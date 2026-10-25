@@ -1,3 +1,5 @@
+import asyncio
+import io
 import os
 import re
 import sqlite3
@@ -14,7 +16,15 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 
-bot = commands.Bot(command_prefix=commands.when_mentioned, intents=discord.Intents.default())
+intents = discord.Intents.default()
+intents.members = True          # privileged: join/leave/role/nickname logs
+intents.message_content = True  # privileged: message edit/delete content
+
+bot = commands.Bot(
+    command_prefix=commands.when_mentioned,
+    intents=intents,
+    max_messages=2000,  # how many recent messages are remembered for edit/delete logs
+)
 
 # ---------------------------------------------------------------------------
 # Case storage (SQLite file next to bot.py). Case numbers are per server.
@@ -39,7 +49,27 @@ db.execute(
 # Upgrade databases made by the older version of the bot.
 if "removed" not in [row[1] for row in db.execute("PRAGMA table_info(cases)")]:
     db.execute("ALTER TABLE cases ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
+db.execute(
+    "CREATE TABLE IF NOT EXISTS settings (guild_id INTEGER PRIMARY KEY, log_channel_id INTEGER)"
+)
 db.commit()
+
+# guild_id -> log channel id (kept in memory so events don't hit the database)
+log_channels = {
+    guild_id: channel_id
+    for guild_id, channel_id in db.execute("SELECT guild_id, log_channel_id FROM settings")
+    if channel_id
+}
+
+
+def set_log_channel(guild_id, channel_id):
+    db.execute(
+        "INSERT INTO settings (guild_id, log_channel_id) VALUES (?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id",
+        (guild_id, channel_id),
+    )
+    db.commit()
+    log_channels[guild_id] = channel_id
 
 
 def create_case(guild_id, user_id, moderator_id, action, reason):
@@ -219,6 +249,97 @@ async def send_dm(user, embed):
         return False
 
 
+# ---------------------------------------------------------------------------
+# Logging helpers
+# ---------------------------------------------------------------------------
+purging = set()  # channel IDs being purged by /purge, so those deletes aren't logged twice
+
+
+def logging_on(guild):
+    return guild is not None and guild.id in log_channels
+
+
+def log_embed(title, user=None, description=None, fields=(), thumbnail=None, footer=None):
+    """Green log embed: user avatar + name on top, optional fields, ID footer, timestamp."""
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=COLOR,
+        timestamp=discord.utils.utcnow(),
+    )
+    if user is not None:
+        embed.set_author(name=str(user), icon_url=user.display_avatar.url)
+    for name, value, inline in fields:
+        embed.add_field(name=name, value=clip(str(value), 1024) or "None", inline=inline)
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    if footer is None and user is not None:
+        footer = f"User ID: {user.id}"
+    if footer:
+        embed.set_footer(text=footer)
+    return embed
+
+
+async def send_log(guild, embed, file=None):
+    """Post an embed to the server's log channel (does nothing if logging isn't set up)."""
+    channel_id = log_channels.get(guild.id)
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        return
+    try:
+        await channel.send(embed=embed, file=file)
+    except discord.Forbidden:
+        if file is not None:  # probably missing Attach Files, so send the embed alone
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException:
+                pass
+    except discord.HTTPException:
+        pass
+
+
+async def audit_executor(guild, action, target_id, within=15):
+    """Find who did something by checking the audit log. Returns the entry or None."""
+    me = guild.me
+    if me is None or not me.guild_permissions.view_audit_log:
+        return None
+    await asyncio.sleep(1)  # the audit log entry can lag a moment behind the event
+    try:
+        async for entry in guild.audit_logs(limit=6, action=action):
+            if getattr(entry.target, "id", None) != target_id:
+                continue
+            if (discord.utils.utcnow() - entry.created_at).total_seconds() <= within:
+                return entry
+    except discord.HTTPException:
+        pass
+    return None
+
+
+def by_bot(entry):
+    """True if an audit entry was caused by this bot (those actions are logged as cases)."""
+    return entry is not None and entry.user is not None and entry.user.id == bot.user.id
+
+
+def role_list(roles):
+    return ", ".join(r.mention for r in roles) or "None"
+
+
+def channel_kind(channel):
+    return channel.type.name.replace("_", " ").title()
+
+
+def transcript_file(messages):
+    """A .txt of deleted messages (only ones the bot still had cached)."""
+    if not messages:
+        return None
+    lines = []
+    for m in sorted(messages, key=lambda m: m.created_at):
+        stamp = m.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        files = "".join(f" [attachment: {a.filename}]" for a in m.attachments)
+        lines.append(f"[{stamp} UTC] {m.author} ({m.author.id}): {m.content}{files}")
+    return discord.File(io.BytesIO("\n".join(lines).encode("utf-8")), filename="deleted-messages.txt")
+
+
 async def moderate(interaction, member, action, past, reason,
                    perform=None, duration=None, bot_must_outrank=True):
     """Shared flow: checks -> case -> DM -> action -> confirmation embed."""
@@ -258,6 +379,7 @@ async def moderate(interaction, member, action, past, reason,
         duration, public=True, description=description,
     )
     await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +572,7 @@ async def unban(interaction: discord.Interaction, user: str,
         public=True, description=description,
     )
     await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +716,7 @@ async def delwarn(interaction: discord.Interaction, user: discord.User,
         thumbnail=user.display_avatar.url,
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 @bot.tree.command(name="clearwarnings", description="Remove all of a user's warnings")
@@ -617,6 +741,7 @@ async def clearwarnings(interaction: discord.Interaction, user: discord.User):
         thumbnail=user.display_avatar.url,
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 @bot.tree.command(name="reason", description="Edit the reason on a case")
@@ -648,6 +773,7 @@ async def edit_reason(interaction: discord.Interaction,
         ],
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 # ---------------------------------------------------------------------------
@@ -665,24 +791,35 @@ async def purge(interaction: discord.Interaction, amount: app_commands.Range[int
         return
 
     await interaction.response.defer(ephemeral=True)
+    purging.add(channel.id)
     try:
         deleted = await channel.purge(
             limit=amount,
             reason=f"Purge by {interaction.user} ({interaction.user.id})",
         )
     except discord.HTTPException:
+        purging.discard(channel.id)
         await fail(
             interaction,
             "I couldn't delete those messages. Check that I have Manage Messages "
             "and Read Message History in this channel.",
         )
         return
+    # keep ignoring the delete events for a few seconds, they arrive after purge() returns
+    asyncio.get_running_loop().call_later(5, purging.discard, channel.id)
 
     count = len(deleted)
     await interaction.followup.send(
         embed=make_embed(f"Deleted {count} message{'s' if count != 1 else ''}."),
         ephemeral=True,
     )
+    log = log_embed(
+        "Messages Purged",
+        description=f"**{count} message{'s' if count != 1 else ''} purged in {channel.mention}**",
+        fields=[("Moderator", interaction.user.mention, True)],
+        footer=f"Moderator ID: {interaction.user.id}",
+    )
+    await send_log(interaction.guild, log, transcript_file(deleted))
 
 
 @bot.tree.command(name="slowmode", description="Set slowmode in this channel")
@@ -713,6 +850,7 @@ async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range
         ],
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 @bot.tree.command(name="lock", description="Stop members from sending messages in this channel")
@@ -754,6 +892,7 @@ async def lock(interaction: discord.Interaction,
         ],
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 @bot.tree.command(name="unlock", description="Let members send messages in this channel again")
@@ -796,6 +935,7 @@ async def unlock(interaction: discord.Interaction,
         ],
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 
 @bot.tree.command(name="nick", description="Change or reset a member's nickname")
@@ -837,6 +977,473 @@ async def nick(interaction: discord.Interaction, member: discord.Member,
         thumbnail=member.display_avatar.url,
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+# ---------------------------------------------------------------------------
+# /setlogs (administrators only)
+# ---------------------------------------------------------------------------
+@bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="The channel to send logs to")
+async def setlogs(interaction: discord.Interaction, channel: discord.TextChannel):
+    perms = channel.permissions_for(interaction.guild.me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+
+    set_log_channel(interaction.guild.id, channel.id)
+    embed = info_embed(
+        title="Logging Enabled",
+        description=f"Server activity will now be logged in {channel.mention}.",
+        fields=[("Set By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    if channel.id != interaction.channel_id:
+        await send_log(interaction.guild, embed)
+
+
+# ---------------------------------------------------------------------------
+# Log events
+# ---------------------------------------------------------------------------
+@bot.event
+async def on_message_delete(message):
+    if not logging_on(message.guild) or message.author.bot or message.channel.id in purging:
+        return
+    fields = []
+    if message.attachments:
+        fields.append(("Attachments", "\n".join(a.filename for a in message.attachments), False))
+    embed = log_embed(
+        "Message Deleted",
+        user=message.author,
+        description=f"**Message sent by {message.author.mention} deleted in {message.channel.mention}**\n"
+                    f"{clip(message.content, 1800) or '*No text content*'}",
+        fields=fields,
+        footer=f"User ID: {message.author.id} • Message ID: {message.id}",
+    )
+    await send_log(message.guild, embed)
+
+
+@bot.event
+async def on_raw_bulk_message_delete(payload):
+    guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
+    if not logging_on(guild) or payload.channel_id in purging:
+        return
+    channel = guild.get_channel(payload.channel_id)
+    where = channel.mention if channel else f"<#{payload.channel_id}>"
+    embed = log_embed(
+        "Bulk Messages Deleted",
+        description=f"**{len(payload.message_ids)} messages deleted in {where}**",
+        footer=f"Channel ID: {payload.channel_id}",
+    )
+    await send_log(guild, embed, transcript_file(payload.cached_messages))
+
+
+@bot.event
+async def on_message_edit(before, after):
+    if not logging_on(after.guild) or after.author.bot or before.content == after.content:
+        return
+    embed = log_embed(
+        "Message Edited",
+        user=after.author,
+        description=f"**Message edited in {after.channel.mention}** [Jump to message]({after.jump_url})",
+        fields=[
+            ("Before", before.content or "*empty*", False),
+            ("After", after.content or "*empty*", False),
+        ],
+        footer=f"User ID: {after.author.id} • Message ID: {after.id}",
+    )
+    await send_log(after.guild, embed)
+
+
+@bot.event
+async def on_member_join(member):
+    if not logging_on(member.guild):
+        return
+    embed = log_embed(
+        "Member Joined",
+        user=member,
+        description=f"{member.mention} joined the server.",
+        fields=[
+            ("Account Created", f"<t:{int(member.created_at.timestamp())}:R>", True),
+            ("Member Count", str(member.guild.member_count), True),
+        ],
+        thumbnail=member.display_avatar.url,
+    )
+    await send_log(member.guild, embed)
+
+
+@bot.event
+async def on_member_remove(member):
+    if not logging_on(member.guild):
+        return
+    roles = [r for r in member.roles if r != member.guild.default_role]
+    fields = [("Roles", role_list(roles), False)]
+    if member.joined_at:
+        fields.insert(0, ("Joined", f"<t:{int(member.joined_at.timestamp())}:R>", True))
+    fields.insert(1 if member.joined_at else 0, ("Member Count", str(member.guild.member_count), True))
+    embed = log_embed(
+        "Member Left",
+        user=member,
+        description=f"{member.mention} left the server.",
+        fields=fields,
+        thumbnail=member.display_avatar.url,
+    )
+    await send_log(member.guild, embed)
+
+
+@bot.event
+async def on_member_update(before, after):
+    guild = after.guild
+    if not logging_on(guild):
+        return
+
+    if before.nick != after.nick:
+        entry = await audit_executor(guild, discord.AuditLogAction.member_update, after.id)
+        if not by_bot(entry):
+            fields = [
+                ("Before", before.nick or "*none*", True),
+                ("After", after.nick or "*none*", True),
+            ]
+            if entry and entry.user and entry.user.id != after.id:
+                fields.append(("Changed By", entry.user.mention, False))
+            await send_log(guild, log_embed(
+                "Nickname Changed", user=after,
+                description=f"{after.mention} had their nickname changed.", fields=fields,
+            ))
+
+    added = [r for r in after.roles if r not in before.roles]
+    removed = [r for r in before.roles if r not in after.roles]
+    if added or removed:
+        entry = await audit_executor(guild, discord.AuditLogAction.member_role_update, after.id)
+        fields = []
+        if added:
+            fields.append(("Roles Added", role_list(added), False))
+        if removed:
+            fields.append(("Roles Removed", role_list(removed), False))
+        if entry and entry.user:
+            fields.append(("Responsible", entry.user.mention, False))
+        await send_log(guild, log_embed(
+            "Roles Updated", user=after,
+            description=f"{after.mention}'s roles were changed.", fields=fields,
+        ))
+
+    if before.timed_out_until != after.timed_out_until:
+        active = after.timed_out_until is not None and after.timed_out_until > discord.utils.utcnow()
+        entry = await audit_executor(guild, discord.AuditLogAction.member_update, after.id)
+        if not by_bot(entry):  # timeouts from this bot are already logged as cases
+            fields = []
+            if active:
+                fields.append(("Until", f"<t:{int(after.timed_out_until.timestamp())}:R>", False))
+            if entry and entry.user:
+                fields.append(("Responsible", entry.user.mention, True))
+                fields.append(("Reason", entry.reason or "No reason given", False))
+            await send_log(guild, log_embed(
+                "Member Timed Out" if active else "Timeout Removed", user=after,
+                description=f"{after.mention} was timed out." if active
+                            else f"{after.mention}'s timeout ended.",
+                fields=fields,
+            ))
+
+
+@bot.event
+async def on_user_update(before, after):
+    changes = []
+    if before.name != after.name:
+        changes.append(("Username", f"{before.name} → {after.name}", False))
+    if before.global_name != after.global_name:
+        changes.append(("Display Name", f"{before.global_name or 'none'} → {after.global_name or 'none'}", False))
+    avatar_changed = before.avatar != after.avatar
+    if avatar_changed:
+        changes.append(("Avatar", "Changed (new picture shown top right)", False))
+    if not changes:
+        return
+    embed = log_embed(
+        "Avatar Changed" if avatar_changed and len(changes) == 1 else "User Updated",
+        user=after,
+        description=f"{after.mention} updated their profile.",
+        fields=changes,
+        thumbnail=after.display_avatar.url,
+    )
+    for guild in bot.guilds:
+        if logging_on(guild) and guild.get_member(after.id):
+            await send_log(guild, embed)
+
+
+@bot.event
+async def on_member_ban(guild, user):
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.ban, user.id)
+    if by_bot(entry):  # already logged as a case
+        return
+    fields = []
+    if entry and entry.user:
+        fields.append(("Banned By", entry.user.mention, True))
+        fields.append(("Reason", entry.reason or "No reason given", False))
+    await send_log(guild, log_embed(
+        "Member Banned", user=user,
+        description=f"{user.mention} was banned.", fields=fields,
+        thumbnail=user.display_avatar.url,
+    ))
+
+
+@bot.event
+async def on_member_unban(guild, user):
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.unban, user.id)
+    if by_bot(entry):  # already logged as a case
+        return
+    fields = []
+    if entry and entry.user:
+        fields.append(("Unbanned By", entry.user.mention, True))
+    await send_log(guild, log_embed(
+        "Member Unbanned", user=user,
+        description=f"{user.mention} was unbanned.", fields=fields,
+        thumbnail=user.display_avatar.url,
+    ))
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if not logging_on(member.guild) or before.channel == after.channel:
+        return
+    if before.channel is None:
+        title, text = "Voice Channel Joined", f"{member.mention} joined {after.channel.mention}"
+    elif after.channel is None:
+        title, text = "Voice Channel Left", f"{member.mention} left {before.channel.mention}"
+    else:
+        title = "Voice Channel Moved"
+        text = f"{member.mention} moved from {before.channel.mention} to {after.channel.mention}"
+    await send_log(member.guild, log_embed(title, user=member, description=f"**{text}**"))
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    guild = channel.guild
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.channel_create, channel.id)
+    fields = [("Name", channel.name, True), ("Type", channel_kind(channel), True)]
+    if getattr(channel, "category", None):
+        fields.append(("Category", channel.category.name, True))
+    if entry and entry.user:
+        fields.append(("Responsible", entry.user.mention, False))
+    await send_log(guild, log_embed(
+        "Channel Created", description=f"{channel.mention} was created.",
+        fields=fields, footer=f"Channel ID: {channel.id}",
+    ))
+
+
+@bot.event
+async def on_guild_channel_delete(channel):
+    guild = channel.guild
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.channel_delete, channel.id)
+    fields = [("Name", channel.name, True), ("Type", channel_kind(channel), True)]
+    if getattr(channel, "category", None):
+        fields.append(("Category", channel.category.name, True))
+    if entry and entry.user:
+        fields.append(("Responsible", entry.user.mention, False))
+    await send_log(guild, log_embed(
+        "Channel Deleted", description=f"**#{channel.name}** was deleted.",
+        fields=fields, footer=f"Channel ID: {channel.id}",
+    ))
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    guild = after.guild
+    if not logging_on(guild):
+        return
+    changes = []
+    if before.name != after.name:
+        changes.append(("Name", f"{before.name} → {after.name}", False))
+    if getattr(before, "topic", None) != getattr(after, "topic", None):
+        changes.append(("Topic", f"{getattr(before, 'topic', None) or 'none'} → "
+                                 f"{getattr(after, 'topic', None) or 'none'}", False))
+    if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
+        changes.append(("Slowmode", f"{before.slowmode_delay}s → {after.slowmode_delay}s", False))
+    if getattr(before, "nsfw", None) != getattr(after, "nsfw", None):
+        changes.append(("Age-Restricted", f"{before.nsfw} → {after.nsfw}", False))
+    if not changes:  # permission and position changes aren't logged
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.channel_update, after.id)
+    if by_bot(entry):  # e.g. /slowmode, already logged
+        return
+    if entry and entry.user:
+        changes.append(("Responsible", entry.user.mention, False))
+    await send_log(guild, log_embed(
+        "Channel Updated", description=f"{after.mention} was updated.",
+        fields=changes, footer=f"Channel ID: {after.id}",
+    ))
+
+
+@bot.event
+async def on_guild_role_create(role):
+    guild = role.guild
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.role_create, role.id)
+    fields = [("Name", role.name, True)]
+    if entry and entry.user:
+        fields.append(("Responsible", entry.user.mention, True))
+    await send_log(guild, log_embed(
+        "Role Created", description=f"{role.mention} was created.",
+        fields=fields, footer=f"Role ID: {role.id}",
+    ))
+
+
+@bot.event
+async def on_guild_role_delete(role):
+    guild = role.guild
+    if not logging_on(guild):
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.role_delete, role.id)
+    fields = [("Name", role.name, True)]
+    if entry and entry.user:
+        fields.append(("Responsible", entry.user.mention, True))
+    await send_log(guild, log_embed(
+        "Role Deleted", description=f"**{role.name}** was deleted.",
+        fields=fields, footer=f"Role ID: {role.id}",
+    ))
+
+
+@bot.event
+async def on_guild_role_update(before, after):
+    guild = after.guild
+    if not logging_on(guild):
+        return
+    changes = []
+    if before.name != after.name:
+        changes.append(("Name", f"{before.name} → {after.name}", False))
+    if before.color != after.color:
+        changes.append(("Color", f"{before.color} → {after.color}", False))
+    if before.hoist != after.hoist:
+        changes.append(("Shown Separately", f"{before.hoist} → {after.hoist}", False))
+    if before.mentionable != after.mentionable:
+        changes.append(("Mentionable", f"{before.mentionable} → {after.mentionable}", False))
+    gained = [n.replace("_", " ").title() for n, v in after.permissions
+              if v and not getattr(before.permissions, n)]
+    lost = [n.replace("_", " ").title() for n, v in after.permissions
+            if not v and getattr(before.permissions, n)]
+    if gained:
+        changes.append(("Permissions Granted", ", ".join(gained), False))
+    if lost:
+        changes.append(("Permissions Removed", ", ".join(lost), False))
+    if not changes:  # position changes aren't logged
+        return
+    entry = await audit_executor(guild, discord.AuditLogAction.role_update, after.id)
+    if entry and entry.user:
+        changes.append(("Responsible", entry.user.mention, False))
+    await send_log(guild, log_embed(
+        "Role Updated", description=f"{after.mention} was updated.",
+        fields=changes, footer=f"Role ID: {after.id}",
+    ))
+
+
+@bot.event
+async def on_guild_emojis_update(guild, before, after):
+    if not logging_on(guild):
+        return
+    before_ids = {e.id for e in before}
+    after_ids = {e.id for e in after}
+    for emoji in after:
+        if emoji.id not in before_ids:
+            await send_log(guild, log_embed(
+                "Emoji Created", description=f"{emoji} **:{emoji.name}:** was added.",
+                thumbnail=emoji.url, footer=f"Emoji ID: {emoji.id}",
+            ))
+    for emoji in before:
+        if emoji.id not in after_ids:
+            await send_log(guild, log_embed(
+                "Emoji Deleted", description=f"**:{emoji.name}:** was removed.",
+                thumbnail=emoji.url, footer=f"Emoji ID: {emoji.id}",
+            ))
+
+
+@bot.event
+async def on_invite_create(invite):
+    guild = bot.get_guild(invite.guild.id) if invite.guild else None
+    if not logging_on(guild):
+        return
+    fields = [
+        ("Code", invite.code, True),
+        ("Channel", invite.channel.mention if invite.channel else "Unknown", True),
+        ("Max Uses", str(invite.max_uses) if invite.max_uses else "Unlimited", True),
+        ("Expires", f"<t:{int(invite.expires_at.timestamp())}:R>" if invite.expires_at else "Never", True),
+    ]
+    await send_log(guild, log_embed(
+        "Invite Created", user=invite.inviter,
+        description=f"{invite.inviter.mention if invite.inviter else 'Someone'} created an invite.",
+        fields=fields,
+    ))
+
+
+@bot.event
+async def on_invite_delete(invite):
+    guild = bot.get_guild(invite.guild.id) if invite.guild else None
+    if not logging_on(guild):
+        return
+    await send_log(guild, log_embed(
+        "Invite Deleted", description=f"Invite `{invite.code}` was deleted.",
+        fields=[("Channel", invite.channel.mention if invite.channel else "Unknown", True)],
+    ))
+
+
+@bot.event
+async def on_guild_update(before, after):
+    if not logging_on(after):
+        return
+    changes = []
+    if before.name != after.name:
+        changes.append(("Name", f"{before.name} → {after.name}", False))
+    if before.icon != after.icon:
+        changes.append(("Icon", "Changed (new icon shown top right)", False))
+    if not changes:
+        return
+    await send_log(after, log_embed(
+        "Server Updated", fields=changes,
+        thumbnail=after.icon.url if after.icon else None,
+        footer=f"Server ID: {after.id}",
+    ))
+
+
+@bot.event
+async def on_thread_create(thread):
+    if not logging_on(thread.guild):
+        return
+    fields = [("Name", thread.name, True)]
+    if thread.parent:
+        fields.append(("Channel", thread.parent.mention, True))
+    await send_log(thread.guild, log_embed(
+        "Thread Created", description=f"{thread.mention} was created.",
+        fields=fields, footer=f"Thread ID: {thread.id}",
+    ))
+
+
+@bot.event
+async def on_thread_delete(thread):
+    if not logging_on(thread.guild):
+        return
+    fields = [("Name", thread.name, True)]
+    if thread.parent:
+        fields.append(("Channel", thread.parent.mention, True))
+    await send_log(thread.guild, log_embed(
+        "Thread Deleted", description=f"**{thread.name}** was deleted.",
+        fields=fields, footer=f"Thread ID: {thread.id}",
+    ))
 
 
 if __name__ == "__main__":
