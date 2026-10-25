@@ -57,6 +57,13 @@ def delete_case(row_id):
     db.commit()
 
 
+def count_warnings(guild_id, user_id):
+    return db.execute(
+        "SELECT COUNT(*) FROM cases WHERE guild_id = ? AND user_id = ? AND action = 'Warn'",
+        (guild_id, user_id),
+    ).fetchone()[0]
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -96,16 +103,42 @@ def check_target(interaction, member, bot_must_outrank=True):
     return None
 
 
-async def send_dm(member, guild, action, reason, case, duration=None):
-    """DM the member. Returns True if it was delivered."""
-    description = reason
+TITLE_NAMES = {
+    "Warn": "Warning",
+    "Timeout": "Timeout",
+    "Kick": "Kick",
+    "Ban": "Ban",
+    "Softban": "Softban",
+}
+
+
+def build_case_embed(guild, member, moderator, action, case, reason,
+                     duration=None, public=False, description=None):
+    """The embed used for both the DM (public=False) and the channel confirmation."""
+    embed = discord.Embed(
+        title=f"Official {TITLE_NAMES[action]} Issued | Case #{case}",
+        description=description,
+        color=COLOR,
+    )
+    if not public:
+        embed.add_field(name="Server", value=guild.name, inline=True)
+    embed.add_field(name="Moderator", value=moderator.mention, inline=True)
+    embed.add_field(name="Reason", value=reason, inline=False)
     if duration:
-        description += f"\n\n**Duration:** {duration}"
+        embed.add_field(name="Duration", value=duration, inline=False)
+    if action == "Warn":
+        embed.add_field(
+            name="Total Warnings",
+            value=str(count_warnings(guild.id, member.id)),
+            inline=False,
+        )
+    embed.set_thumbnail(url=member.display_avatar.url)  # affected user's picture, top right
+    embed.set_footer(text=f"Sent via {bot.user.name}")
+    return embed
 
-    embed = discord.Embed(title=action, description=description, color=COLOR)
-    embed.set_author(name=guild.name, icon_url=guild.icon.url if guild.icon else None)
-    embed.set_footer(text=f"Case #{case}")
 
+async def send_dm(member, embed):
+    """DM the member. Returns True if it was delivered."""
     try:
         await member.send(embed=embed)
         return True
@@ -127,7 +160,8 @@ async def moderate(interaction, member, action, past, reason,
     audit_reason = f"[Case #{case}] {interaction.user} ({interaction.user.id}): {reason}"[:512]
 
     # DM first, because after a kick/ban we can no longer reach them.
-    dm_sent = await send_dm(member, guild, action, reason, case, duration)
+    dm_embed = build_case_embed(guild, member, interaction.user, action, case, reason, duration)
+    dm_sent = await send_dm(member, dm_embed)
 
     if perform:
         try:
@@ -143,14 +177,14 @@ async def moderate(interaction, member, action, past, reason,
             )
             return
 
-    description = f"{member.mention} has been {past}.\n\n**Reason:** {reason}"
-    if duration:
-        description += f"\n**Duration:** {duration}"
+    description = f"{member.mention} has been {past}."
     if not dm_sent:
-        description += "\n\n*I couldn't DM them (their DMs are closed).*"
+        description += "\n*I couldn't DM them (their DMs are closed).*"
 
-    embed = make_embed(description)
-    embed.set_footer(text=f"Case #{case}")
+    embed = build_case_embed(
+        guild, member, interaction.user, action, case, reason,
+        duration, public=True, description=description,
+    )
     await interaction.followup.send(embed=embed)
 
 
