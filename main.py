@@ -1,7 +1,8 @@
 import os
 import re
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import discord
 from discord import app_commands
@@ -30,10 +31,14 @@ db.execute(
         moderator_id INTEGER NOT NULL,
         action TEXT NOT NULL,
         reason TEXT NOT NULL,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        removed INTEGER NOT NULL DEFAULT 0
     )
     """
 )
+# Upgrade databases made by the older version of the bot.
+if "removed" not in [row[1] for row in db.execute("PRAGMA table_info(cases)")]:
+    db.execute("ALTER TABLE cases ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
 db.commit()
 
 
@@ -57,11 +62,31 @@ def delete_case(row_id):
     db.commit()
 
 
-def count_warnings(guild_id, user_id):
+def get_case(guild_id, case_number):
     return db.execute(
-        "SELECT COUNT(*) FROM cases WHERE guild_id = ? AND user_id = ? AND action = 'Warn'",
+        "SELECT id, case_number, user_id, moderator_id, action, reason, created_at, removed "
+        "FROM cases WHERE guild_id = ? AND case_number = ?",
+        (guild_id, case_number),
+    ).fetchone()
+
+
+def active_warnings(guild_id, user_id):
+    """Active warnings, newest first: (id, case_number, reason, moderator_id, created_at)."""
+    return db.execute(
+        "SELECT id, case_number, reason, moderator_id, created_at FROM cases "
+        "WHERE guild_id = ? AND user_id = ? AND action = 'Warn' AND removed = 0 "
+        "ORDER BY case_number DESC",
         (guild_id, user_id),
-    ).fetchone()[0]
+    ).fetchall()
+
+
+def count_warnings(guild_id, user_id):
+    return len(active_warnings(guild_id, user_id))
+
+
+def remove_warnings(row_ids):
+    db.executemany("UPDATE cases SET removed = 1 WHERE id = ?", [(i,) for i in row_ids])
+    db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -69,6 +94,52 @@ def count_warnings(guild_id, user_id):
 # ---------------------------------------------------------------------------
 def make_embed(description):
     return discord.Embed(description=description, color=COLOR)
+
+
+def info_embed(title=None, description=None, fields=(), thumbnail=None):
+    """Standard embed: green, optional fields, avatar top right, footer."""
+    embed = discord.Embed(title=title, description=description, color=COLOR)
+    for name, value, inline in fields:
+        embed.add_field(name=name, value=value, inline=inline)
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    embed.set_footer(text=f"Sent via {bot.user.name}")
+    return embed
+
+
+def clip(text, limit):
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def unix(created_at):
+    """SQLite CURRENT_TIMESTAMP (UTC text) -> unix seconds for Discord timestamps."""
+    parsed = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp())
+
+
+async def resolve_user(user_id):
+    user = bot.get_user(user_id)
+    if user:
+        return user
+    try:
+        return await bot.fetch_user(user_id)
+    except discord.HTTPException:
+        return None
+
+
+async def fail(interaction, message, after_defer=False):
+    """Send an error only the command user can see."""
+    embed = make_embed(message)
+    if not interaction.response.is_done():
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+    if after_defer:
+        # A public "thinking..." placeholder can't become private, so remove it first.
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
@@ -103,12 +174,14 @@ def check_target(interaction, member, bot_must_outrank=True):
     return None
 
 
-TITLE_NAMES = {
-    "Warn": "Warning",
-    "Timeout": "Timeout",
-    "Kick": "Kick",
-    "Ban": "Ban",
-    "Softban": "Softban",
+TITLES = {
+    "Warn": "Official Warning Issued",
+    "Timeout": "Official Timeout Issued",
+    "Untimeout": "Official Timeout Removed",
+    "Kick": "Official Kick Issued",
+    "Ban": "Official Ban Issued",
+    "Softban": "Official Softban Issued",
+    "Unban": "Official Unban Issued",
 }
 
 
@@ -116,7 +189,7 @@ def build_case_embed(guild, member, moderator, action, case, reason,
                      duration=None, public=False, description=None):
     """The embed used for both the DM (public=False) and the channel confirmation."""
     embed = discord.Embed(
-        title=f"Official {TITLE_NAMES[action]} Issued | Case #{case}",
+        title=f"{TITLES[action]} | Case #{case}",
         description=description,
         color=COLOR,
     )
@@ -137,10 +210,10 @@ def build_case_embed(guild, member, moderator, action, case, reason,
     return embed
 
 
-async def send_dm(member, embed):
-    """DM the member. Returns True if it was delivered."""
+async def send_dm(user, embed):
+    """DM the user. Returns True if it was delivered."""
     try:
-        await member.send(embed=embed)
+        await user.send(embed=embed)
         return True
     except discord.HTTPException:
         return False
@@ -151,7 +224,7 @@ async def moderate(interaction, member, action, past, reason,
     """Shared flow: checks -> case -> DM -> action -> confirmation embed."""
     error = check_target(interaction, member, bot_must_outrank)
     if error:
-        await interaction.response.send_message(embed=make_embed(error), ephemeral=True)
+        await fail(interaction, error)
         return
 
     await interaction.response.defer()
@@ -168,12 +241,11 @@ async def moderate(interaction, member, action, past, reason,
             await perform(audit_reason)
         except discord.HTTPException:
             delete_case(row_id)
-            await interaction.followup.send(
-                embed=make_embed(
-                    "I couldn't do that. Check that I have the right permissions "
-                    "and that my role is above theirs."
-                ),
-                ephemeral=True,
+            await fail(
+                interaction,
+                "I couldn't do that. Check that I have the right permissions "
+                "and that my role is above theirs.",
+                after_defer=True,
             )
             return
 
@@ -208,16 +280,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     else:
         message = "Something went wrong running that command."
         print(f"Command error: {error!r}")
-
-    embed = make_embed(message)
-    if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
-    else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+    await fail(interaction, message)
 
 
 # ---------------------------------------------------------------------------
-# Commands
+# General
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="ping", description="Check the bot's latency")
 async def ping(interaction: discord.Interaction):
@@ -226,6 +293,9 @@ async def ping(interaction: discord.Interaction):
     )
 
 
+# ---------------------------------------------------------------------------
+# Punishments (Moderate Members / Kick Members / Ban Members)
+# ---------------------------------------------------------------------------
 @bot.tree.command(name="warn", description="Warn a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
@@ -249,10 +319,7 @@ async def timeout(interaction: discord.Interaction, member: discord.Member,
                   duration: str, reason: app_commands.Range[str, 1, 400]):
     parsed = parse_duration(duration)
     if not parsed:
-        await interaction.response.send_message(
-            embed=make_embed("Invalid duration. Use something like `10m`, `2h` or `1d` (max `28d`)."),
-            ephemeral=True,
-        )
+        await fail(interaction, "Invalid duration. Use something like `10m`, `2h` or `1d` (max `28d`).")
         return
     delta, label = parsed
 
@@ -261,6 +328,23 @@ async def timeout(interaction: discord.Interaction, member: discord.Member,
 
     await moderate(interaction, member, "Timeout", "timed out", reason,
                    perform=perform, duration=label)
+
+
+@bot.tree.command(name="untimeout", description="Remove a member's timeout")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(member="The member to untimeout", reason="Why the timeout is being removed")
+async def untimeout(interaction: discord.Interaction, member: discord.Member,
+                    reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    if not member.is_timed_out():
+        await fail(interaction, f"{member.mention} isn't timed out.")
+        return
+
+    async def perform(audit_reason):
+        await member.timeout(None, reason=audit_reason)
+
+    await moderate(interaction, member, "Untimeout", "removed from timeout", reason, perform=perform)
 
 
 @bot.tree.command(name="kick", description="Kick a member")
@@ -301,6 +385,458 @@ async def softban(interaction: discord.Interaction, member: discord.Member,
         await interaction.guild.unban(member, reason=f"Softban: {audit_reason}"[:512])
 
     await moderate(interaction, member, "Softban", "softbanned", reason, perform=perform)
+
+
+async def banned_autocomplete(interaction: discord.Interaction, current: str):
+    """Suggest banned users as you type (name or ID)."""
+    if interaction.guild is None:
+        return []
+    needle = current.lower()
+    choices = []
+    try:
+        async for entry in interaction.guild.bans(limit=1000):
+            label = f"{entry.user} ({entry.user.id})"
+            if needle in label.lower():
+                choices.append(app_commands.Choice(name=label[:100], value=str(entry.user.id)))
+                if len(choices) >= 25:
+                    break
+    except discord.HTTPException:
+        pass
+    return choices
+
+
+@bot.tree.command(name="unban", description="Unban a user")
+@app_commands.guild_only()
+@app_commands.default_permissions(ban_members=True)
+@app_commands.checks.has_permissions(ban_members=True)
+@app_commands.describe(user="Pick a banned user, or paste their user ID", reason="Why they are being unbanned")
+@app_commands.autocomplete(user=banned_autocomplete)
+async def unban(interaction: discord.Interaction, user: str,
+                reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    if not user.strip().isdigit():
+        await fail(interaction, "Pick a banned user from the list, or paste their user ID.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    target = await resolve_user(int(user.strip()))
+    if target is None:
+        await fail(interaction, "I couldn't find a user with that ID.", after_defer=True)
+        return
+
+    row_id, case = create_case(guild.id, target.id, interaction.user.id, "Unban", reason)
+    audit_reason = f"[Case #{case}] {interaction.user} ({interaction.user.id}): {reason}"[:512]
+
+    try:
+        await guild.unban(target, reason=audit_reason)
+    except discord.NotFound:
+        delete_case(row_id)
+        await fail(interaction, "That user isn't banned.", after_defer=True)
+        return
+    except discord.HTTPException:
+        delete_case(row_id)
+        await fail(interaction, "I couldn't do that. Check that I have the Ban Members permission.",
+                   after_defer=True)
+        return
+
+    dm_embed = build_case_embed(guild, target, interaction.user, "Unban", case, reason)
+    dm_sent = await send_dm(target, dm_embed)
+
+    description = f"{target.mention} has been unbanned."
+    if not dm_sent:
+        description += "\n*I couldn't DM them.*"
+    embed = build_case_embed(
+        guild, target, interaction.user, "Unban", case, reason,
+        public=True, description=description,
+    )
+    await interaction.followup.send(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# Case lookup and warning management (Moderate Members). Lookups are private.
+# ---------------------------------------------------------------------------
+@bot.tree.command(name="warnings", description="View a member's active warnings")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(user="The user to look up")
+async def warnings_cmd(interaction: discord.Interaction, user: discord.User):
+    rows = active_warnings(interaction.guild.id, user.id)
+
+    if not rows:
+        description = f"{user.mention} has no active warnings."
+    else:
+        shown = rows[:10]
+        description = "\n\n".join(
+            f"**Case #{r[1]}** · <t:{unix(r[4])}:R> · by <@{r[3]}>\n{clip(r[2], 150)}"
+            for r in shown
+        )
+        if len(rows) > len(shown):
+            description += f"\n\n*...and {len(rows) - len(shown)} older. Use /history to see everything.*"
+
+    embed = info_embed(
+        title=f"Warnings for {user.display_name} ({len(rows)})",
+        description=description,
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="case", description="Look up a case by its number")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(number="The case number")
+async def case_lookup(interaction: discord.Interaction, number: app_commands.Range[int, 1, 1000000]):
+    await interaction.response.defer(ephemeral=True)
+    row = get_case(interaction.guild.id, number)
+    if not row:
+        await fail(interaction, f"I couldn't find case #{number}.")
+        return
+
+    _, num, user_id, mod_id, action, reason, created_at, removed = row
+    target = await resolve_user(user_id)
+
+    fields = [
+        ("Action", action, True),
+        ("User", f"<@{user_id}>", True),
+        ("Moderator", f"<@{mod_id}>", True),
+        ("Date", f"<t:{unix(created_at)}:F>", False),
+        ("Reason", reason, False),
+    ]
+    if action == "Warn":
+        fields.append(("Status", "Removed" if removed else "Active", False))
+
+    embed = info_embed(
+        title=f"Case #{num}",
+        fields=fields,
+        thumbnail=target.display_avatar.url if target else None,
+    )
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="history", description="View every moderation case for a user")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(user="The user to look up")
+async def history_cmd(interaction: discord.Interaction, user: discord.User):
+    rows = db.execute(
+        "SELECT case_number, action, reason, created_at, removed FROM cases "
+        "WHERE guild_id = ? AND user_id = ? ORDER BY case_number DESC",
+        (interaction.guild.id, user.id),
+    ).fetchall()
+
+    if not rows:
+        description = f"{user.mention} has no moderation history."
+    else:
+        shown = rows[:10]
+        description = "\n\n".join(
+            f"**Case #{n}** · {action}{' (removed)' if removed else ''} · <t:{unix(created)}:R>\n"
+            f"{clip(reason, 80)}"
+            for n, action, reason, created, removed in shown
+        )
+        if len(rows) > len(shown):
+            description += f"\n\n*...and {len(rows) - len(shown)} older cases. Use /case to view one.*"
+
+    embed = info_embed(
+        title=f"History for {user.display_name} ({len(rows)})",
+        description=description,
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="delwarn", description="Remove warnings from a user")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(
+    user="The user to remove warnings from",
+    case="Remove one specific warning by its case number",
+    amount="Or remove their most recent warnings (default 1)",
+)
+async def delwarn(interaction: discord.Interaction, user: discord.User,
+                  case: Optional[int] = None, amount: Optional[int] = None):
+    if case is not None and amount is not None:
+        await fail(interaction, "Use either a case number or an amount, not both.")
+        return
+    if case is not None and case < 1:
+        await fail(interaction, "That isn't a valid case number.")
+        return
+    if amount is not None and not 1 <= amount <= 50:
+        await fail(interaction, "Amount must be between 1 and 50.")
+        return
+
+    rows = active_warnings(interaction.guild.id, user.id)
+    if not rows:
+        await fail(interaction, f"{user.mention} has no active warnings.")
+        return
+
+    if case is not None:
+        chosen = [r for r in rows if r[1] == case]
+        if not chosen:
+            await fail(interaction, f"{user.mention} doesn't have an active warning with case #{case}.")
+            return
+    else:
+        chosen = rows[: amount or 1]
+
+    remove_warnings([r[0] for r in chosen])
+    embed = info_embed(
+        title="Warnings Removed",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Removed", ", ".join(f"#{r[1]}" for r in chosen), False),
+            ("Remaining Warnings", str(len(rows) - len(chosen)), False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="clearwarnings", description="Remove all of a user's warnings")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(user="The user to clear")
+async def clearwarnings(interaction: discord.Interaction, user: discord.User):
+    rows = active_warnings(interaction.guild.id, user.id)
+    if not rows:
+        await fail(interaction, f"{user.mention} has no active warnings.")
+        return
+
+    remove_warnings([r[0] for r in rows])
+    embed = info_embed(
+        title="Warnings Cleared",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Warnings Removed", str(len(rows)), False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="reason", description="Edit the reason on a case")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@app_commands.checks.has_permissions(moderate_members=True)
+@app_commands.describe(case="The case number", new_reason="The new reason")
+async def edit_reason(interaction: discord.Interaction,
+                      case: app_commands.Range[int, 1, 1000000],
+                      new_reason: app_commands.Range[str, 1, 400]):
+    row = get_case(interaction.guild.id, case)
+    if not row:
+        await fail(interaction, f"I couldn't find case #{case}.")
+        return
+
+    old_reason = row[5]
+    db.execute(
+        "UPDATE cases SET reason = ? WHERE guild_id = ? AND case_number = ?",
+        (new_reason, interaction.guild.id, case),
+    )
+    db.commit()
+
+    embed = info_embed(
+        title=f"Case #{case} Updated",
+        fields=[
+            ("Moderator", interaction.user.mention, False),
+            ("Old Reason", old_reason, False),
+            ("New Reason", new_reason, False),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# Channel and member tools
+# ---------------------------------------------------------------------------
+@bot.tree.command(name="purge", description="Delete recent messages in this channel")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
+@app_commands.describe(amount="How many messages to delete (1-100)")
+async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
+    channel = interaction.channel
+    if not hasattr(channel, "purge"):
+        await fail(interaction, "I can't purge messages in this kind of channel.")
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        deleted = await channel.purge(
+            limit=amount,
+            reason=f"Purge by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.HTTPException:
+        await fail(
+            interaction,
+            "I couldn't delete those messages. Check that I have Manage Messages "
+            "and Read Message History in this channel.",
+        )
+        return
+
+    count = len(deleted)
+    await interaction.followup.send(
+        embed=make_embed(f"Deleted {count} message{'s' if count != 1 else ''}."),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="slowmode", description="Set slowmode in this channel")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.describe(seconds="Seconds between messages (0 turns it off, max 21600)")
+async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
+    channel = interaction.channel
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        await fail(interaction, "Slowmode can only be set in text channels and threads.")
+        return
+
+    try:
+        await channel.edit(
+            slowmode_delay=seconds,
+            reason=f"Slowmode by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't change slowmode. Check that I have Manage Channels here.")
+        return
+
+    embed = info_embed(
+        title="Slowmode Updated",
+        fields=[
+            ("Moderator", interaction.user.mention, True),
+            ("Slowmode", "Off" if seconds == 0 else f"{seconds}s", True),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="lock", description="Stop members from sending messages in this channel")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.describe(reason="Why the channel is being locked")
+async def lock(interaction: discord.Interaction,
+               reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    channel = interaction.channel
+    if not isinstance(channel, discord.TextChannel):
+        await fail(interaction, "I can only lock text channels.")
+        return
+
+    everyone = interaction.guild.default_role
+    overwrite = channel.overwrites_for(everyone)
+    if overwrite.send_messages is False:
+        await fail(interaction, "This channel is already locked.")
+        return
+
+    overwrite.send_messages = False
+    overwrite.send_messages_in_threads = False
+    try:
+        await channel.set_permissions(
+            everyone, overwrite=overwrite,
+            reason=f"Lock by {interaction.user} ({interaction.user.id}): {reason}"[:512],
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't lock this channel. Check that I have Manage Channels "
+                                "and Manage Roles here.")
+        return
+
+    embed = info_embed(
+        title="Channel Locked",
+        fields=[
+            ("Channel", channel.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Reason", reason, False),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="unlock", description="Let members send messages in this channel again")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_channels=True)
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.describe(reason="Why the channel is being unlocked")
+async def unlock(interaction: discord.Interaction,
+                 reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    channel = interaction.channel
+    if not isinstance(channel, discord.TextChannel):
+        await fail(interaction, "I can only unlock text channels.")
+        return
+
+    everyone = interaction.guild.default_role
+    overwrite = channel.overwrites_for(everyone)
+    if overwrite.send_messages is not False:
+        await fail(interaction, "This channel isn't locked.")
+        return
+
+    overwrite.send_messages = None
+    overwrite.send_messages_in_threads = None
+    try:
+        await channel.set_permissions(
+            everyone,
+            overwrite=None if overwrite.is_empty() else overwrite,
+            reason=f"Unlock by {interaction.user} ({interaction.user.id}): {reason}"[:512],
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't unlock this channel. Check that I have Manage Channels "
+                                "and Manage Roles here.")
+        return
+
+    embed = info_embed(
+        title="Channel Unlocked",
+        fields=[
+            ("Channel", channel.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Reason", reason, False),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="nick", description="Change or reset a member's nickname")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_nicknames=True)
+@app_commands.checks.has_permissions(manage_nicknames=True)
+@app_commands.describe(member="The member to rename", nickname="The new nickname (leave empty to reset)")
+async def nick(interaction: discord.Interaction, member: discord.Member,
+               nickname: Optional[str] = None):
+    nickname = (nickname or "").strip() or None
+    if nickname and len(nickname) > 32:
+        await fail(interaction, "Nicknames can be at most 32 characters.")
+        return
+
+    error = check_target(interaction, member)
+    if error:
+        await fail(interaction, error)
+        return
+
+    old_name = member.display_name
+    try:
+        await member.edit(
+            nick=nickname,
+            reason=f"Nickname change by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't change that nickname. Check that I have Manage Nicknames "
+                                "and that my role is above theirs.")
+        return
+
+    embed = info_embed(
+        title="Nickname Updated",
+        fields=[
+            ("User", member.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Old Nickname", old_name, False),
+            ("New Nickname", nickname or "Reset", False),
+        ],
+        thumbnail=member.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 if __name__ == "__main__":
