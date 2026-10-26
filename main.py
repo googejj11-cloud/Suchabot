@@ -416,6 +416,128 @@ async def ping(interaction: discord.Interaction):
 
 
 # ---------------------------------------------------------------------------
+# Info commands (anyone can use these)
+# ---------------------------------------------------------------------------
+def discord_time(dt):
+    stamp = int(dt.timestamp())
+    return f"<t:{stamp}:F> (<t:{stamp}:R>)"
+
+
+def roles_text(roles):
+    """Role mentions, highest first, trimmed to fit an embed field."""
+    roles = sorted((r for r in roles if not r.is_default()), key=lambda r: r.position, reverse=True)
+    if not roles:
+        return "None"
+    parts, length = [], 0
+    for role in roles:
+        if length + len(role.mention) + 1 > 900:
+            parts.append(f"+{len(roles) - len(parts)} more")
+            break
+        parts.append(role.mention)
+        length += len(role.mention) + 1
+    return " ".join(parts)
+
+
+def avatar_links(asset, custom=True):
+    formats = ["png", "jpg", "webp"] if custom else ["png"]
+    if custom and asset.is_animated():
+        formats.append("gif")
+    return " · ".join(
+        f"[{fmt.upper()}]({asset.replace(size=1024, format=fmt).url})" for fmt in formats
+    )
+
+
+@bot.tree.command(name="userinfo", description="Show information about a user")
+@app_commands.guild_only()
+@app_commands.describe(user="The user to look up (leave empty for yourself)")
+async def userinfo(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    user = user or interaction.user
+    member = interaction.guild.get_member(user.id)
+
+    fields = [
+        ("Display Name", user.display_name, True),
+        ("Username", user.name, True),
+        ("ID", str(user.id), True),
+        ("Account Created", discord_time(user.created_at), False),
+    ]
+    if user.bot:
+        fields.insert(3, ("Bot", "Yes", True))
+
+    if member:
+        if member.joined_at:
+            fields.append(("Joined Server", discord_time(member.joined_at), False))
+        if member.premium_since:
+            fields.append(("Boosting Since", discord_time(member.premium_since), False))
+        role_count = len([r for r in member.roles if not r.is_default()])
+        fields.append((f"Roles ({role_count})", roles_text(member.roles), False))
+        if not member.top_role.is_default():
+            fields.append(("Highest Role", member.top_role.mention, True))
+    else:
+        fields.append(("Server", "Not a member of this server", False))
+
+    embed = info_embed(
+        title=f"User Info | {user.display_name}",
+        fields=fields,
+        thumbnail=(member or user).display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="serverinfo", description="Show information about this server")
+@app_commands.guild_only()
+async def serverinfo(interaction: discord.Interaction):
+    guild = interaction.guild
+    owner = f"<@{guild.owner_id}>" if guild.owner_id else "Unknown"
+    channels = (
+        f"{len(guild.text_channels)} text · {len(guild.voice_channels)} voice · "
+        f"{len(guild.categories)} categories"
+    )
+    fields = [
+        ("Owner", owner, True),
+        ("ID", str(guild.id), True),
+        ("Members", str(guild.member_count), True),
+        ("Created", discord_time(guild.created_at), False),
+        ("Channels", channels, False),
+        ("Roles", str(len(guild.roles) - 1), True),
+        ("Emojis", str(len(guild.emojis)), True),
+        ("Boosts", f"Level {guild.premium_tier} ({guild.premium_subscription_count} boosts)", True),
+        ("Verification", guild.verification_level.name.replace("_", " ").title(), True),
+    ]
+    if guild.description:
+        fields.insert(0, ("Description", clip(guild.description, 500), False))
+
+    embed = info_embed(
+        title=f"Server Info | {guild.name}",
+        fields=fields,
+        thumbnail=guild.icon.url if guild.icon else None,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="avatar", description="Show a user's avatar in full size")
+@app_commands.guild_only()
+@app_commands.describe(user="The user whose avatar to show (leave empty for yourself)")
+async def avatar(interaction: discord.Interaction, user: Optional[discord.User] = None):
+    user = user or interaction.user
+    member = interaction.guild.get_member(user.id)
+    shown = (member or user).display_avatar
+
+    has_server_avatar = member is not None and member.guild_avatar is not None
+    custom = user.avatar is not None or has_server_avatar
+
+    if has_server_avatar:
+        description = f"**Server avatar:** {avatar_links(shown)}"
+        if user.avatar is not None:
+            description += f"\n**Global avatar:** {avatar_links(user.avatar)}"
+    else:
+        description = avatar_links(shown, custom)
+
+    embed = info_embed(title=f"{user.display_name}'s Avatar", description=description)
+    embed.set_image(url=shown.with_size(1024).url)
+    await interaction.response.send_message(embed=embed)
+
+
+# ---------------------------------------------------------------------------
 # Punishments (Moderate Members / Kick Members / Ban Members)
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="warn", description="Warn a member")
