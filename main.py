@@ -72,6 +72,77 @@ def set_log_channel(guild_id, channel_id):
     log_channels[guild_id] = channel_id
 
 
+# ---------------------------------------------------------------------------
+# Counting game storage: one counting channel per server, state kept in memory
+# (channel_id -> state) and saved to the database after every change.
+# ---------------------------------------------------------------------------
+db.execute(
+    """
+    CREATE TABLE IF NOT EXISTS counting (
+        guild_id INTEGER PRIMARY KEY,
+        channel_id INTEGER NOT NULL,
+        current_count INTEGER NOT NULL DEFAULT 0,
+        last_user_id INTEGER,
+        last_message_id INTEGER,
+        high_score INTEGER NOT NULL DEFAULT 0
+    )
+    """
+)
+db.commit()
+
+
+def _counting_state(row):
+    return {
+        "guild_id": row[0],
+        "channel_id": row[1],
+        "current_count": row[2],
+        "last_user_id": row[3],
+        "last_message_id": row[4],
+        "high_score": row[5],
+    }
+
+
+_COUNTING_COLUMNS = "guild_id, channel_id, current_count, last_user_id, last_message_id, high_score"
+counting_state = {
+    row[1]: _counting_state(row)
+    for row in db.execute(f"SELECT {_COUNTING_COLUMNS} FROM counting")
+}
+
+
+def set_counting_channel(guild_id, channel_id):
+    """Make this the server's counting channel. Re-selecting the same channel keeps progress."""
+    row = db.execute(
+        f"SELECT {_COUNTING_COLUMNS} FROM counting WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    if row and row[1] == channel_id:
+        return counting_state.setdefault(channel_id, _counting_state(row))
+
+    if row:
+        counting_state.pop(row[1], None)  # stop counting in the old channel
+    high_score = row[5] if row else 0
+    db.execute(
+        "INSERT INTO counting (guild_id, channel_id, current_count, last_user_id, last_message_id, high_score) "
+        "VALUES (?, ?, 0, NULL, NULL, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, current_count = 0, "
+        "last_user_id = NULL, last_message_id = NULL, high_score = excluded.high_score",
+        (guild_id, channel_id, high_score),
+    )
+    db.commit()
+    state = _counting_state((guild_id, channel_id, 0, None, None, high_score))
+    counting_state[channel_id] = state
+    return state
+
+
+def save_counting(state):
+    db.execute(
+        "UPDATE counting SET current_count = ?, last_user_id = ?, last_message_id = ?, high_score = ? "
+        "WHERE guild_id = ?",
+        (state["current_count"], state["last_user_id"], state["last_message_id"],
+         state["high_score"], state["guild_id"]),
+    )
+    db.commit()
+
+
 def create_case(guild_id, user_id, moderator_id, action, reason):
     """Insert a case and return (row_id, case_number)."""
     number = db.execute(
@@ -1100,6 +1171,159 @@ async def nick(interaction: discord.Interaction, member: discord.Member,
     )
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
+
+
+# ---------------------------------------------------------------------------
+# Counting game
+# ---------------------------------------------------------------------------
+@bot.tree.command(name="countingset", description="Set the channel for the counting game")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(channel="The channel where people will count")
+async def countingset(interaction: discord.Interaction, channel: discord.TextChannel):
+    perms = channel.permissions_for(interaction.guild.me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+            ("Add Reactions", perms.add_reactions),
+            ("Read Message History", perms.read_message_history),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+
+    state = set_counting_channel(interaction.guild.id, channel.id)
+    embed = info_embed(
+        title="Counting Channel Set",
+        description=f"People can now count in {channel.mention}.",
+        fields=[
+            ("Next Number", str(state["current_count"] + 1), True),
+            ("High Score", str(state["high_score"]), True),
+            ("Set By", interaction.user.mention, False),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+    if channel.id != interaction.channel_id:
+        rules = info_embed(
+            title="Counting",
+            description="Count up one number at a time, starting from the next number.\n"
+                        "You can't count twice in a row, and getting a number wrong resets the count.\n"
+                        "Chat messages that aren't numbers are fine.",
+            fields=[("Next Number", str(state["current_count"] + 1), True)],
+        )
+        try:
+            await channel.send(embed=rules)
+        except discord.HTTPException:
+            pass
+
+
+@bot.listen("on_message")
+async def counting_on_message(message):
+    state = counting_state.get(message.channel.id)
+    if state is None or message.guild is None or message.author.bot:
+        return
+
+    content = message.content.strip()
+    if not re.fullmatch(r"\d{1,18}", content):
+        return  # normal chat is allowed in the counting channel
+
+    number = int(content)
+    expected = state["current_count"] + 1
+    twice_in_a_row = message.author.id == state["last_user_id"]
+
+    if number == expected and not twice_in_a_row:
+        # update the state straight away so two people typing at once can't both count
+        state["current_count"] = number
+        state["last_user_id"] = message.author.id
+        state["last_message_id"] = message.id
+        state["high_score"] = max(state["high_score"], number)
+        save_counting(state)
+        try:
+            await message.add_reaction("✅")
+        except discord.HTTPException:
+            pass
+        return
+
+    # wrong number (or counting twice in a row): reset
+    previous = state["current_count"]
+    state["current_count"] = 0
+    state["last_user_id"] = None
+    state["last_message_id"] = None
+    save_counting(state)
+
+    if previous == 0:
+        text = f"{message.author.mention} ruined it right at the start!"
+    else:
+        text = f"{message.author.mention} ruined it at **{previous}**!"
+    if number == expected:
+        text += "\nYou can't count twice in a row."
+    else:
+        text += f"\nThe next number was **{expected}**, not **{number}**."
+    text += f"\nThe count is back to **0**, so start again from **1**.\nHigh score: **{state['high_score']}**"
+
+    try:
+        await message.add_reaction("❌")
+    except discord.HTTPException:
+        pass
+    embed = info_embed(
+        title="Count Ruined",
+        description=text,
+        thumbnail=message.author.display_avatar.url,
+    )
+    try:
+        await message.channel.send(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
+async def _counting_notice(channel_id, text):
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        return
+    try:
+        await channel.send(embed=info_embed(description=text))
+    except discord.HTTPException:
+        pass
+
+
+@bot.listen("on_raw_message_delete")
+async def counting_on_delete(payload):
+    state = counting_state.get(payload.channel_id)
+    if state is None or state["current_count"] == 0 or payload.message_id != state["last_message_id"]:
+        return
+    state["last_message_id"] = None
+    save_counting(state)
+    await _counting_notice(
+        payload.channel_id,
+        f"<@{state['last_user_id']}> deleted their number! "
+        f"The next number is **{state['current_count'] + 1}**.",
+    )
+
+
+@bot.listen("on_raw_message_edit")
+async def counting_on_edit(payload):
+    state = counting_state.get(payload.channel_id)
+    if state is None or state["current_count"] == 0 or payload.message_id != state["last_message_id"]:
+        return
+    content = payload.data.get("content")
+    if content is None:
+        return
+    content = content.strip()
+    if re.fullmatch(r"\d{1,18}", content) and int(content) == state["current_count"]:
+        return  # same number, nothing changed
+    state["last_message_id"] = None
+    save_counting(state)
+    await _counting_notice(
+        payload.channel_id,
+        f"<@{state['last_user_id']}> edited their number! "
+        f"The next number is **{state['current_count'] + 1}**.",
+    )
 
 
 # ---------------------------------------------------------------------------
