@@ -21,7 +21,7 @@ COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 # The status under the bot's name: "Watching <this text>". Max 128 characters.
 # Change "watching" to playing, listening or competing if you prefer.
 ACTIVITY_TYPE = discord.ActivityType.watching
-ACTIVITY_TEXT = "Watching The Tuna Inc. Complex | /help"
+ACTIVITY_TEXT = "Watching The Tuna Inc Complex"
 
 intents = discord.Intents.default()
 intents.members = True          # privileged: join/leave/role/nickname logs
@@ -288,6 +288,32 @@ def set_level_channel(guild_id, channel_id):
         level_channels[guild_id] = channel_id
     else:
         level_channels.pop(guild_id, None)
+
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS welcome_settings (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)"
+)
+db.commit()
+
+# guild_id -> channel for welcome messages (no entry = welcome messages are off)
+welcome_channels = {
+    guild_id: channel_id
+    for guild_id, channel_id in db.execute("SELECT guild_id, channel_id FROM welcome_settings")
+    if channel_id
+}
+
+
+def set_welcome_channel(guild_id, channel_id):
+    db.execute(
+        "INSERT INTO welcome_settings (guild_id, channel_id) VALUES (?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id",
+        (guild_id, channel_id),
+    )
+    db.commit()
+    if channel_id:
+        welcome_channels[guild_id] = channel_id
+    else:
+        welcome_channels.pop(guild_id, None)
 
 
 def ranked_members(guild):
@@ -1900,6 +1926,78 @@ async def levelreset(interaction: discord.Interaction, confirm: bool = False):
     )
     await interaction.followup.send(embed=embed)
     await send_log(guild, embed)
+
+
+# ---------------------------------------------------------------------------
+# Welcome messages
+# ---------------------------------------------------------------------------
+def welcome_embed(member):
+    guild = member.guild
+    embed = discord.Embed(
+        title=f"Welcome to {guild.name} {member.display_name}!",
+        description=f"We now have **{guild.member_count}** members!",
+        color=COLOR,
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)  # their picture, top right
+    embed.set_footer(text=f"User ID: {member.id}")
+    return embed
+
+
+@bot.listen("on_member_join")
+async def send_welcome(member):
+    if member.bot:
+        return
+    channel_id = welcome_channels.get(member.guild.id)
+    channel = member.guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        return
+    try:
+        await channel.send(f"Welcome {member.mention}!", embed=welcome_embed(member))
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="welcomeset", description="Set the channel for welcome messages")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="Where to welcome new members (leave empty to turn welcome messages off)")
+async def welcomeset(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
+    if channel is not None:
+        perms = channel.permissions_for(interaction.guild.me)
+        missing = [
+            name for name, ok in (
+                ("View Channel", perms.view_channel),
+                ("Send Messages", perms.send_messages),
+                ("Embed Links", perms.embed_links),
+            ) if not ok
+        ]
+        if missing:
+            await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+            return
+
+    guild = interaction.guild
+    old_id = welcome_channels.get(guild.id)
+    set_welcome_channel(guild.id, channel.id if channel else None)
+
+    embed = info_embed(
+        title="Welcome Channel Set" if channel else "Welcome Messages Off",
+        description=(f"New members will be welcomed in {channel.mention}." if channel
+                     else "New members will no longer be welcomed."),
+        fields=[
+            ("Previous", f"<#{old_id}>" if old_id else "Not set", True),
+            ("Set By", interaction.user.mention, True),
+        ],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(guild, embed)
+
+    if channel is not None:  # show the admin what it will look like, using themselves as the new member
+        await interaction.followup.send(
+            content=f"Preview of the welcome message:\n\nWelcome {interaction.user.mention}!",
+            embed=welcome_embed(interaction.user),
+            ephemeral=True,
+        )
 
 
 # ---------------------------------------------------------------------------
