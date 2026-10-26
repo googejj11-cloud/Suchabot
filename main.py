@@ -18,6 +18,11 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 
+# The status under the bot's name: "Watching <this text>". Max 128 characters.
+# Change "watching" to playing, listening or competing if you prefer.
+ACTIVITY_TYPE = discord.ActivityType.watching
+ACTIVITY_TEXT = "Watching The Tuna Inc. Complex | /help"
+
 intents = discord.Intents.default()
 intents.members = True          # privileged: join/leave/role/nickname logs
 intents.message_content = True  # privileged: message edit/delete content
@@ -26,6 +31,8 @@ bot = commands.Bot(
     command_prefix=commands.when_mentioned,
     intents=intents,
     max_messages=2000,  # how many recent messages are remembered for edit/delete logs
+    activity=discord.Activity(type=ACTIVITY_TYPE, name=ACTIVITY_TEXT),
+    status=discord.Status.online,
 )
 
 # ---------------------------------------------------------------------------
@@ -607,7 +614,8 @@ async def moderate(interaction, member, action, past, reason,
 # ---------------------------------------------------------------------------
 @bot.event
 async def setup_hook():
-    await bot.tree.sync()
+    for synced in await bot.tree.sync():
+        command_mentions[synced.name] = synced.mention
 
 
 @bot.event
@@ -755,6 +763,38 @@ async def avatar(interaction: discord.Interaction, user: Optional[discord.User] 
     embed = info_embed(title=f"{user.display_name}'s Avatar", description=description)
     embed.set_image(url=shown.with_size(1024).url)
     await interaction.response.send_message(embed=embed)
+
+
+# ---------------------------------------------------------------------------
+# /help (lists every command, grouped by who can use it, and stays up to date by itself)
+# ---------------------------------------------------------------------------
+command_mentions = {}  # command name -> clickable mention, filled in after the commands sync
+
+
+def mention_for(name):
+    return command_mentions.get(name, f"`/{name}`")
+
+
+@bot.tree.command(name="help", description="Show what the bot can do")
+async def help_command(interaction: discord.Interaction):
+    groups = {"Everyone": [], "Moderators": [], "Administrators": []}
+    for command in sorted(bot.tree.get_commands(), key=lambda c: c.name):
+        perms = command.default_permissions
+        if perms is None:
+            group = "Everyone"
+        elif perms.administrator or perms.manage_guild:
+            group = "Administrators"
+        else:
+            group = "Moderators"
+        groups[group].append(f"{mention_for(command.name)} · {command.description}")
+
+    sections = [f"**{name}**\n" + "\n".join(lines) for name, lines in groups.items() if lines]
+    embed = info_embed(
+        title=f"{bot.user.name} Commands",
+        description=clip("\n\n".join(sections), 4000),
+        thumbnail=bot.user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
