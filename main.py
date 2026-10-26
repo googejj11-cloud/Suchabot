@@ -1,8 +1,12 @@
 import asyncio
 import io
+import json
+import math
 import os
+import random
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -141,6 +145,115 @@ def save_counting(state):
          state["high_score"], state["guild_id"]),
     )
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Levelling storage: total XP per member per server. Levels are worked out from XP.
+# ---------------------------------------------------------------------------
+db.execute(
+    """
+    CREATE TABLE IF NOT EXISTS levels (
+        guild_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        xp INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    )
+    """
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS level_settings (guild_id INTEGER PRIMARY KEY, channel_id INTEGER)"
+)
+db.commit()
+
+# guild_id -> channel for level-up messages (none set = announce where they levelled up)
+level_channels = {
+    guild_id: channel_id
+    for guild_id, channel_id in db.execute("SELECT guild_id, channel_id FROM level_settings")
+    if channel_id
+}
+
+MAX_LEVEL = 1000
+
+
+def xp_needed(level):
+    """XP needed to go from `level` to `level + 1`."""
+    return 5 * level ** 2 + 50 * level + 100
+
+
+def total_xp_for_level(level):
+    """Total XP a member has when they first reach `level`."""
+    return sum(xp_needed(i) for i in range(level))
+
+
+MAX_TOTAL_XP = total_xp_for_level(MAX_LEVEL)
+
+
+def level_from_xp(xp):
+    """Total XP -> (level, XP progress inside that level)."""
+    level = 0
+    while level < MAX_LEVEL:
+        need = xp_needed(level)
+        if xp < need:
+            break
+        xp -= need
+        level += 1
+    return level, xp
+
+
+def get_xp(guild_id, user_id):
+    row = db.execute(
+        "SELECT xp FROM levels WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def set_xp(guild_id, user_id, xp):
+    db.execute(
+        "INSERT INTO levels (guild_id, user_id, xp) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp = excluded.xp",
+        (guild_id, user_id, xp),
+    )
+    db.commit()
+
+
+def add_xp(guild_id, user_id, amount):
+    """Returns (old_xp, new_xp)."""
+    old = get_xp(guild_id, user_id)
+    new = min(old + amount, MAX_TOTAL_XP)
+    set_xp(guild_id, user_id, new)
+    return old, new
+
+
+def import_xp(guild_id, entries):
+    """entries: {user_id: total_xp}. Never lowers someone's existing XP."""
+    db.executemany(
+        "INSERT INTO levels (guild_id, user_id, xp) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp = MAX(levels.xp, excluded.xp)",
+        [(guild_id, user_id, xp) for user_id, xp in entries.items()],
+    )
+    db.commit()
+
+
+def set_level_channel(guild_id, channel_id):
+    db.execute(
+        "INSERT INTO level_settings (guild_id, channel_id) VALUES (?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id",
+        (guild_id, channel_id),
+    )
+    db.commit()
+    if channel_id:
+        level_channels[guild_id] = channel_id
+    else:
+        level_channels.pop(guild_id, None)
+
+
+def ranked_members(guild):
+    """[(user_id, xp)] for members currently in the server, highest XP first."""
+    rows = db.execute(
+        "SELECT user_id, xp FROM levels WHERE guild_id = ? AND xp > 0 ORDER BY xp DESC, user_id ASC",
+        (guild.id,),
+    ).fetchall()
+    return [(user_id, xp) for user_id, xp in rows if guild.get_member(user_id) is not None]
 
 
 def create_case(guild_id, user_id, moderator_id, action, reason):
@@ -1324,6 +1437,353 @@ async def counting_on_edit(payload):
         f"<@{state['last_user_id']}> edited their number! "
         f"The next number is **{state['current_count'] + 1}**.",
     )
+
+
+# ---------------------------------------------------------------------------
+# Levelling
+# ---------------------------------------------------------------------------
+XP_COOLDOWN = 60  # seconds between XP gains per member
+last_xp_gain = {}
+
+
+def progress_bar(progress, need, width=12):
+    filled = int(width * progress / need) if need else 0
+    return "▰" * filled + "▱" * (width - filled)
+
+
+async def announce_level_up(message, level):
+    embed = info_embed(
+        title="Level Up!",
+        description=f"{message.author.mention} reached **level {level}**!",
+        thumbnail=message.author.display_avatar.url,
+    )
+    channel_id = level_channels.get(message.guild.id)
+    targets = []
+    if channel_id and message.guild.get_channel(channel_id):
+        targets.append(message.guild.get_channel(channel_id))
+    targets.append(message.channel)  # fallback if the level channel can't be used
+    for channel in targets:
+        try:
+            await channel.send(embed=embed)
+            return
+        except discord.HTTPException:
+            continue
+
+
+@bot.listen("on_message")
+async def levels_on_message(message):
+    if message.guild is None or message.author.bot or message.channel.id in counting_state:
+        return
+    key = (message.guild.id, message.author.id)
+    now = time.monotonic()
+    if now - last_xp_gain.get(key, -XP_COOLDOWN) < XP_COOLDOWN:
+        return
+    last_xp_gain[key] = now
+
+    old_xp, new_xp = add_xp(message.guild.id, message.author.id, random.randint(15, 25))
+    new_level = level_from_xp(new_xp)[0]
+    if new_level > level_from_xp(old_xp)[0]:
+        await announce_level_up(message, new_level)
+
+
+@bot.tree.command(name="rank", description="Check your rank, or another member's")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to check (leave empty for yourself)")
+async def rank(interaction: discord.Interaction, user: Optional[discord.Member] = None):
+    member = user or interaction.user
+    xp = get_xp(interaction.guild.id, member.id)
+    level, progress = level_from_xp(xp)
+    need = xp_needed(level)
+
+    board = ranked_members(interaction.guild)
+    position = next((i for i, (uid, _) in enumerate(board, 1) if uid == member.id), None)
+
+    embed = info_embed(
+        title=f"Rank | {member.display_name}",
+        description=f"{progress_bar(progress, need)}  {int(100 * progress / need)}% to level {level + 1}",
+        fields=[
+            ("Rank", f"#{position} of {len(board)}" if position else "Unranked", True),
+            ("Level", str(level), True),
+            ("XP", f"{progress:,} / {need:,}", True),
+            ("Total XP", f"{xp:,}", True),
+        ],
+        thumbnail=member.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="leaderboard", description="Show the server's top members by XP")
+@app_commands.guild_only()
+@app_commands.describe(page="Which page to show")
+async def leaderboard(interaction: discord.Interaction, page: app_commands.Range[int, 1, 1000] = 1):
+    guild = interaction.guild
+    board = ranked_members(guild)
+    if not board:
+        await interaction.response.send_message(
+            embed=info_embed(title=f"Leaderboard | {guild.name}",
+                             description="Nobody has earned any XP yet. Start chatting!")
+        )
+        return
+
+    pages = -(-len(board) // 10)
+    page = min(page, pages)
+    start = (page - 1) * 10
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(place, f'**{place}.**')} <@{uid}> · Level {level_from_xp(xp)[0]} · {xp:,} XP"
+        for place, (uid, xp) in enumerate(board[start:start + 10], start + 1)
+    ]
+    embed = info_embed(
+        title=f"Leaderboard | {guild.name}",
+        description="\n".join(lines),
+        thumbnail=guild.icon.url if guild.icon else None,
+    )
+    embed.set_footer(text=f"Page {page} of {pages} · Sent via {bot.user.name}")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="levelset", description="Set a member's level")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(user="The member to change", level=f"The level to set (0-{MAX_LEVEL})")
+async def levelset(interaction: discord.Interaction, user: discord.Member,
+                   level: app_commands.Range[int, 0, MAX_LEVEL]):
+    if user.bot:
+        await fail(interaction, "Bots don't earn XP.")
+        return
+
+    old_level = level_from_xp(get_xp(interaction.guild.id, user.id))[0]
+    set_xp(interaction.guild.id, user.id, total_xp_for_level(level))
+
+    embed = info_embed(
+        title="Level Set",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Level", f"{old_level} → {level}", False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="levelchannelset", description="Set the channel for level-up messages")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="Where to announce level-ups (leave empty to announce in the channel they chat in)")
+async def levelchannelset(interaction: discord.Interaction,
+                          channel: Optional[discord.TextChannel] = None):
+    if channel is not None:
+        perms = channel.permissions_for(interaction.guild.me)
+        missing = [
+            name for name, ok in (
+                ("View Channel", perms.view_channel),
+                ("Send Messages", perms.send_messages),
+                ("Embed Links", perms.embed_links),
+            ) if not ok
+        ]
+        if missing:
+            await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+            return
+
+    set_level_channel(interaction.guild.id, channel.id if channel else None)
+    embed = info_embed(
+        title="Level Channel Set" if channel else "Level Channel Reset",
+        description=(f"Level-ups will be announced in {channel.mention}." if channel
+                     else "Level-ups will be announced in the channel the member is chatting in."),
+        fields=[("Set By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+# ---------------------------------------------------------------------------
+# Importing levels from another bot's database export (Firebase JSON)
+# ---------------------------------------------------------------------------
+ID_RE = re.compile(r"\d{15,20}")
+XP_KEYS = {"xp", "exp", "experience", "points", "totalxp", "xptotal"}
+LEVEL_KEYS = {"level", "lvl"}
+USER_ID_FIELDS = {"userid", "uid", "memberid", "discordid", "id", "user"}
+GUILD_ID_FIELDS = {"guildid", "serverid", "guild"}
+
+
+def _norm(key):
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _to_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if math.isfinite(value) and value >= 0 else None
+    if isinstance(value, str) and re.fullmatch(r"\d+(\.\d+)?", value.strip()):
+        return int(float(value))
+    return None
+
+
+def _stats_from(value):
+    """(xp, level) if `value` looks like one member's level data, else None."""
+    if isinstance(value, dict):
+        xp = level = None
+        for key, val in value.items():
+            name = _norm(key)
+            if name in XP_KEYS and xp is None:
+                xp = _to_int(val)
+            elif name in LEVEL_KEYS and level is None:
+                level = _to_int(val)
+        return None if xp is None and level is None else (xp, level)
+    number = _to_int(value)
+    return None if number is None else (number, None)  # {"<user id>": 450} means 450 XP
+
+
+def collect_levels(data):
+    """Find member level data in any JSON shape. Returns [(old_server_id or None, user_id, xp, level)]."""
+    found = []
+
+    def walk(node, servers):
+        if isinstance(node, dict):
+            # a record that carries its own user id, e.g. {"userId": "...", "xp": 10}
+            stats = _stats_from(node)
+            if stats is not None:
+                user_id = server_id = None
+                for key, val in node.items():
+                    name = _norm(key)
+                    if name in USER_ID_FIELDS and ID_RE.fullmatch(str(val)):
+                        user_id = int(val)
+                    elif name in GUILD_ID_FIELDS and ID_RE.fullmatch(str(val)):
+                        server_id = int(val)
+                if user_id is not None:
+                    found.append((server_id or (servers[-1] if servers else None), user_id, *stats))
+                    return
+            for key, val in node.items():
+                if ID_RE.fullmatch(str(key)):
+                    stats = _stats_from(val)
+                    if stats is not None:
+                        found.append((servers[-1] if servers else None, int(key), *stats))
+                    else:
+                        walk(val, servers + [int(key)])  # an ID holding more data: probably a server
+                else:
+                    walk(val, servers)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, servers)
+
+    walk(data, [])
+    return found
+
+
+def imported_total(xp, level, xp_is_total):
+    """Turn one old record into total XP in this bot's system."""
+    level = None if level is None else min(level, MAX_LEVEL)
+    if level is not None and xp is not None and not xp_is_total:
+        # keep the old level exactly, and keep their progress inside it
+        return total_xp_for_level(level) + min(xp, xp_needed(level) - 1)
+    if xp is not None:
+        return min(xp, MAX_TOTAL_XP)
+    return total_xp_for_level(level)
+
+
+@bot.tree.command(name="levelimport", description="Import levels from an old bot's JSON export")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(
+    file="The JSON export from your old bot's Firebase database",
+    apply="Turn on to actually import. Leave off to just preview what I found.",
+    xp_is="How to read the old XP numbers (only matters if the file has both level and XP)",
+    old_server_id="Only needed if the file has data for several servers",
+)
+@app_commands.choices(xp_is=[
+    app_commands.Choice(name="Progress inside the level (resets each level)", value="progress"),
+    app_commands.Choice(name="Total XP", value="total"),
+])
+async def levelimport(interaction: discord.Interaction, file: discord.Attachment,
+                      apply: bool = False, xp_is: str = "progress",
+                      old_server_id: Optional[str] = None):
+    if file.size > 10_000_000:
+        await fail(interaction, "That file is too big (10 MB max).")
+        return
+    if old_server_id and not ID_RE.fullmatch(old_server_id.strip()):
+        await fail(interaction, "The old server ID should be a long number, like `123456789012345678`.")
+        return
+
+    await interaction.response.defer(ephemeral=not apply)
+    try:
+        data = json.loads((await file.read()).decode("utf-8-sig"))
+    except (ValueError, discord.HTTPException):
+        await fail(interaction, "I couldn't read that file as JSON. Use the export from Firebase "
+                                "(Export JSON, or the output of `firestore_export.py`).", after_defer=apply)
+        return
+
+    found = collect_levels(data)
+    if not found:
+        await fail(interaction, "I couldn't find any member levels in that file. I look for Discord user IDs "
+                                "with XP or level values next to them. Send me a small sample of the file "
+                                "(with a few IDs changed) and I'll match its format.", after_defer=apply)
+        return
+
+    guild = interaction.guild
+    server_ids = {s for s, *_ in found if s is not None}
+    if server_ids:
+        wanted = int(old_server_id) if old_server_id else guild.id
+        selected = [entry for entry in found if entry[0] == wanted]
+        if not selected:
+            counts = {}
+            for s, *_ in found:
+                counts[s] = counts.get(s, 0) + 1
+            listing = ", ".join(f"`{s}` ({n} members)" for s, n in list(counts.items())[:8])
+            await fail(interaction, "The file has data for other server IDs, none matching this server: "
+                                    f"{listing}. Run the command again with **old_server_id** set to the one "
+                                    "that was your server.", after_defer=apply)
+            return
+    else:
+        selected = found
+
+    totals = {}
+    both = xp_only = level_only = 0
+    for _, user_id, xp, level in selected:
+        if xp is not None and level is not None:
+            both += 1
+        elif xp is not None:
+            xp_only += 1
+        else:
+            level_only += 1
+        total = imported_total(xp, level, xp_is == "total")
+        totals[user_id] = max(total, totals.get(user_id, 0))
+
+    top = sorted(totals.items(), key=lambda item: item[1], reverse=True)[:5]
+    top_text = "\n".join(
+        f"{place}. <@{uid}> · Level {level_from_xp(total)[0]} · {total:,} XP"
+        for place, (uid, total) in enumerate(top, 1)
+    )
+    fields = [
+        ("Members Found", str(len(totals)), True),
+        ("Level + XP", str(both), True),
+        ("XP only / Level only", f"{xp_only} / {level_only}", True),
+        ("Top 5 After Import", top_text, False),
+    ]
+
+    if not apply:
+        embed = info_embed(
+            title="Level Import Preview",
+            description="Nothing has been saved yet. If this looks right, run the command again "
+                        "with **apply** turned on.",
+            fields=fields,
+        )
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    import_xp(guild.id, totals)
+    embed = info_embed(
+        title="Levels Imported",
+        description=f"Imported {len(totals)} members. Anyone who already had more XP here kept it.",
+        fields=fields + [("Imported By", interaction.user.mention, False)],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
 
 
 # ---------------------------------------------------------------------------
