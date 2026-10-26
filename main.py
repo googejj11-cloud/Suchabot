@@ -1,7 +1,5 @@
 import asyncio
 import io
-import json
-import math
 import os
 import random
 import re
@@ -224,14 +222,52 @@ def add_xp(guild_id, user_id, amount):
     return old, new
 
 
-def import_xp(guild_id, entries):
-    """entries: {user_id: total_xp}. Never lowers someone's existing XP."""
-    db.executemany(
-        "INSERT INTO levels (guild_id, user_id, xp) VALUES (?, ?, ?) "
-        "ON CONFLICT(guild_id, user_id) DO UPDATE SET xp = MAX(levels.xp, excluded.xp)",
-        [(guild_id, user_id, xp) for user_id, xp in entries.items()],
+db.execute(
+    "CREATE TABLE IF NOT EXISTS level_roles ("
+    "guild_id INTEGER NOT NULL, level INTEGER NOT NULL, role_id INTEGER NOT NULL, "
+    "PRIMARY KEY (guild_id, level))"
+)
+db.commit()
+
+
+def level_role_rows(guild_id):
+    """[(level, role_id)] for the server, lowest level first."""
+    return db.execute(
+        "SELECT level, role_id FROM level_roles WHERE guild_id = ? ORDER BY level ASC", (guild_id,)
+    ).fetchall()
+
+
+def add_level_role(guild_id, level, role_id):
+    """One role per level, and a role can only belong to one level. Returns what it replaced."""
+    replaced = db.execute(
+        "SELECT level, role_id FROM level_roles WHERE guild_id = ? AND (level = ? OR role_id = ?)",
+        (guild_id, level, role_id),
+    ).fetchall()
+    db.execute(
+        "DELETE FROM level_roles WHERE guild_id = ? AND (level = ? OR role_id = ?)",
+        (guild_id, level, role_id),
+    )
+    db.execute(
+        "INSERT INTO level_roles (guild_id, level, role_id) VALUES (?, ?, ?)",
+        (guild_id, level, role_id),
     )
     db.commit()
+    return [row for row in replaced if row != (level, role_id)]
+
+
+def remove_level_role(guild_id, role_id):
+    cursor = db.execute(
+        "DELETE FROM level_roles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def reset_levels(guild_id):
+    """Delete everyone's XP in the server. Returns how many members were reset."""
+    cursor = db.execute("DELETE FROM levels WHERE guild_id = ?", (guild_id,))
+    db.commit()
+    return cursor.rowcount
 
 
 def set_level_channel(guild_id, channel_id):
@@ -1442,7 +1478,7 @@ async def counting_on_edit(payload):
 # ---------------------------------------------------------------------------
 # Levelling
 # ---------------------------------------------------------------------------
-XP_COOLDOWN = 60  # seconds between XP gains per member
+XP_COOLDOWN = 10  # seconds between XP gains per member
 last_xp_gain = {}
 
 
@@ -1451,10 +1487,13 @@ def progress_bar(progress, need, width=12):
     return "▰" * filled + "▱" * (width - filled)
 
 
-async def announce_level_up(message, level):
+async def announce_level_up(message, level, new_role=None):
+    description = f"{message.author.mention} reached **level {level}**!"
+    if new_role is not None:
+        description += f"\nThey earned the {new_role.mention} role."
     embed = info_embed(
         title="Level Up!",
-        description=f"{message.author.mention} reached **level {level}**!",
+        description=description,
         thumbnail=message.author.display_avatar.url,
     )
     channel_id = level_channels.get(message.guild.id)
@@ -1483,7 +1522,8 @@ async def levels_on_message(message):
     old_xp, new_xp = add_xp(message.guild.id, message.author.id, random.randint(15, 25))
     new_level = level_from_xp(new_xp)[0]
     if new_level > level_from_xp(old_xp)[0]:
-        await announce_level_up(message, new_level)
+        new_role, _ = await apply_level_role(message.author, new_level)
+        await announce_level_up(message, new_level, new_role)
 
 
 @bot.tree.command(name="rank", description="Check your rank, or another member's")
@@ -1555,6 +1595,7 @@ async def levelset(interaction: discord.Interaction, user: discord.Member,
 
     old_level = level_from_xp(get_xp(interaction.guild.id, user.id))[0]
     set_xp(interaction.guild.id, user.id, total_xp_for_level(level))
+    await apply_level_role(user, level)
 
     embed = info_embed(
         title="Level Set",
@@ -1601,186 +1642,183 @@ async def levelchannelset(interaction: discord.Interaction,
 
 
 # ---------------------------------------------------------------------------
-# Importing levels from another bot's database export (Firebase JSON)
+# Level roles: a member holds only the highest level role they've earned
 # ---------------------------------------------------------------------------
-ID_RE = re.compile(r"\d{15,20}")
-XP_KEYS = {"xp", "exp", "experience", "points", "totalxp", "xptotal"}
-LEVEL_KEYS = {"level", "lvl"}
-USER_ID_FIELDS = {"userid", "uid", "memberid", "discordid", "id", "user"}
-GUILD_ID_FIELDS = {"guildid", "serverid", "guild"}
+def level_role_targets(guild):
+    """[(level, Role)] for level roles that still exist, lowest level first."""
+    pairs = []
+    for level, role_id in level_role_rows(guild.id):
+        role = guild.get_role(role_id)
+        if role is not None:
+            pairs.append((level, role))
+    return pairs
 
 
-def _norm(key):
-    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+async def apply_level_role(member, level, extra_remove=()):
+    """Give the member the one level role for `level` and take away their other level roles.
+    Returns (role_added_or_None, [roles_removed])."""
+    pairs = level_role_targets(member.guild)
+    configured = {role.id for _, role in pairs} | set(extra_remove)
+    if not configured:
+        return None, []
+
+    target = None
+    for needed, role in pairs:
+        if level >= needed:
+            target = role  # ends on the highest role they qualify for
+
+    remove = [r for r in member.roles if r.id in configured and (target is None or r.id != target.id)]
+    add = target if target is not None and target not in member.roles else None
+    try:
+        if remove:
+            await member.remove_roles(*remove, reason="Level roles: only the highest one is kept")
+        if add:
+            await member.add_roles(add, reason=f"Reached level {level}")
+    except discord.HTTPException:
+        return None, []
+    return add, remove
 
 
-def _to_int(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value) if math.isfinite(value) and value >= 0 else None
-    if isinstance(value, str) and re.fullmatch(r"\d+(\.\d+)?", value.strip()):
-        return int(float(value))
+async def sync_level_roles(guild, extra_remove=()):
+    """Make everyone's level role match their XP. Returns how many members were changed."""
+    pairs = level_role_targets(guild)
+    configured = {role.id for _, role in pairs} | set(extra_remove)
+    if not configured:
+        return 0
+
+    xp_by_user = dict(db.execute("SELECT user_id, xp FROM levels WHERE guild_id = ?", (guild.id,)))
+    members = {uid: guild.get_member(uid) for uid in xp_by_user}
+    members = {uid: m for uid, m in members.items() if m is not None}
+    for role_id in configured:  # also catch people holding a level role they haven't earned
+        role = guild.get_role(role_id)
+        if role is not None:
+            for m in role.members:
+                members[m.id] = m
+
+    changed = 0
+    for uid, member in members.items():
+        if member.bot:
+            continue
+        added, removed = await apply_level_role(member, level_from_xp(xp_by_user.get(uid, 0))[0], extra_remove)
+        if added or removed:
+            changed += 1
+    return changed
+
+
+async def check_role_usable(interaction, role):
+    """Return an error message if the bot can't hand this role out, else None."""
+    me = interaction.guild.me
+    if role.is_default() or role.managed:
+        return "That role can't be used as a level role (it's @everyone or managed by a bot or integration)."
+    if not me.guild_permissions.manage_roles:
+        return "I need the **Manage Roles** permission to hand out level roles."
+    if role >= me.top_role:
+        return (f"My highest role needs to be above {role.mention}, otherwise I can't give it out. "
+                "Drag my role higher in Server Settings → Roles.")
     return None
 
 
-def _stats_from(value):
-    """(xp, level) if `value` looks like one member's level data, else None."""
-    if isinstance(value, dict):
-        xp = level = None
-        for key, val in value.items():
-            name = _norm(key)
-            if name in XP_KEYS and xp is None:
-                xp = _to_int(val)
-            elif name in LEVEL_KEYS and level is None:
-                level = _to_int(val)
-        return None if xp is None and level is None else (xp, level)
-    number = _to_int(value)
-    return None if number is None else (number, None)  # {"<user id>": 450} means 450 XP
-
-
-def collect_levels(data):
-    """Find member level data in any JSON shape. Returns [(old_server_id or None, user_id, xp, level)]."""
-    found = []
-
-    def walk(node, servers):
-        if isinstance(node, dict):
-            # a record that carries its own user id, e.g. {"userId": "...", "xp": 10}
-            stats = _stats_from(node)
-            if stats is not None:
-                user_id = server_id = None
-                for key, val in node.items():
-                    name = _norm(key)
-                    if name in USER_ID_FIELDS and ID_RE.fullmatch(str(val)):
-                        user_id = int(val)
-                    elif name in GUILD_ID_FIELDS and ID_RE.fullmatch(str(val)):
-                        server_id = int(val)
-                if user_id is not None:
-                    found.append((server_id or (servers[-1] if servers else None), user_id, *stats))
-                    return
-            for key, val in node.items():
-                if ID_RE.fullmatch(str(key)):
-                    stats = _stats_from(val)
-                    if stats is not None:
-                        found.append((servers[-1] if servers else None, int(key), *stats))
-                    else:
-                        walk(val, servers + [int(key)])  # an ID holding more data: probably a server
-                else:
-                    walk(val, servers)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item, servers)
-
-    walk(data, [])
-    return found
-
-
-def imported_total(xp, level, xp_is_total):
-    """Turn one old record into total XP in this bot's system."""
-    level = None if level is None else min(level, MAX_LEVEL)
-    if level is not None and xp is not None and not xp_is_total:
-        # keep the old level exactly, and keep their progress inside it
-        return total_xp_for_level(level) + min(xp, xp_needed(level) - 1)
-    if xp is not None:
-        return min(xp, MAX_TOTAL_XP)
-    return total_xp_for_level(level)
-
-
-@bot.tree.command(name="levelimport", description="Import levels from an old bot's JSON export")
+@bot.tree.command(name="levelrole-add", description="Give a role to members who reach a level")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(
-    file="The JSON export from your old bot's Firebase database",
-    apply="Turn on to actually import. Leave off to just preview what I found.",
-    xp_is="How to read the old XP numbers (only matters if the file has both level and XP)",
-    old_server_id="Only needed if the file has data for several servers",
-)
-@app_commands.choices(xp_is=[
-    app_commands.Choice(name="Progress inside the level (resets each level)", value="progress"),
-    app_commands.Choice(name="Total XP", value="total"),
-])
-async def levelimport(interaction: discord.Interaction, file: discord.Attachment,
-                      apply: bool = False, xp_is: str = "progress",
-                      old_server_id: Optional[str] = None):
-    if file.size > 10_000_000:
-        await fail(interaction, "That file is too big (10 MB max).")
-        return
-    if old_server_id and not ID_RE.fullmatch(old_server_id.strip()):
-        await fail(interaction, "The old server ID should be a long number, like `123456789012345678`.")
+@app_commands.describe(role="The role to give out", level="The level members need to reach to get it")
+async def levelrole_add(interaction: discord.Interaction, role: discord.Role,
+                        level: app_commands.Range[int, 1, MAX_LEVEL]):
+    error = await check_role_usable(interaction, role)
+    if error:
+        await fail(interaction, error)
         return
 
-    await interaction.response.defer(ephemeral=not apply)
-    try:
-        data = json.loads((await file.read()).decode("utf-8-sig"))
-    except (ValueError, discord.HTTPException):
-        await fail(interaction, "I couldn't read that file as JSON. Use the export from Firebase "
-                                "(Export JSON, or the output of `firestore_export.py`).", after_defer=apply)
-        return
-
-    found = collect_levels(data)
-    if not found:
-        await fail(interaction, "I couldn't find any member levels in that file. I look for Discord user IDs "
-                                "with XP or level values next to them. Send me a small sample of the file "
-                                "(with a few IDs changed) and I'll match its format.", after_defer=apply)
-        return
-
+    await interaction.response.defer()
     guild = interaction.guild
-    server_ids = {s for s, *_ in found if s is not None}
-    if server_ids:
-        wanted = int(old_server_id) if old_server_id else guild.id
-        selected = [entry for entry in found if entry[0] == wanted]
-        if not selected:
-            counts = {}
-            for s, *_ in found:
-                counts[s] = counts.get(s, 0) + 1
-            listing = ", ".join(f"`{s}` ({n} members)" for s, n in list(counts.items())[:8])
-            await fail(interaction, "The file has data for other server IDs, none matching this server: "
-                                    f"{listing}. Run the command again with **old_server_id** set to the one "
-                                    "that was your server.", after_defer=apply)
-            return
-    else:
-        selected = found
+    replaced = add_level_role(guild.id, level, role.id)
+    changed = await sync_level_roles(guild)
 
-    totals = {}
-    both = xp_only = level_only = 0
-    for _, user_id, xp, level in selected:
-        if xp is not None and level is not None:
-            both += 1
-        elif xp is not None:
-            xp_only += 1
-        else:
-            level_only += 1
-        total = imported_total(xp, level, xp_is == "total")
-        totals[user_id] = max(total, totals.get(user_id, 0))
-
-    top = sorted(totals.items(), key=lambda item: item[1], reverse=True)[:5]
-    top_text = "\n".join(
-        f"{place}. <@{uid}> · Level {level_from_xp(total)[0]} · {total:,} XP"
-        for place, (uid, total) in enumerate(top, 1)
-    )
     fields = [
-        ("Members Found", str(len(totals)), True),
-        ("Level + XP", str(both), True),
-        ("XP only / Level only", f"{xp_only} / {level_only}", True),
-        ("Top 5 After Import", top_text, False),
+        ("Role", role.mention, True),
+        ("Level Required", str(level), True),
+        ("Members Updated", str(changed), True),
     ]
+    if replaced:
+        fields.append(("Replaced", "\n".join(f"Level {lvl}: <@&{rid}>" for lvl, rid in replaced), False))
+    embed = info_embed(
+        title="Level Role Added",
+        description=f"Members who reach **level {level}** get {role.mention}. It replaces their previous level role.",
+        fields=fields + [("Set By", interaction.user.mention, False)],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
 
-    if not apply:
-        embed = info_embed(
-            title="Level Import Preview",
-            description="Nothing has been saved yet. If this looks right, run the command again "
-                        "with **apply** turned on.",
-            fields=fields,
-        )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="levelrole-remove", description="Stop giving out a level role")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The level role to remove")
+async def levelrole_remove(interaction: discord.Interaction, role: discord.Role):
+    if not remove_level_role(interaction.guild.id, role.id):
+        await fail(interaction, f"{role.mention} isn't a level role.")
         return
 
-    import_xp(guild.id, totals)
+    await interaction.response.defer()
+    # the role is taken off everyone who had it, and members drop to the next role they qualify for
+    changed = await sync_level_roles(interaction.guild, extra_remove=(role.id,))
     embed = info_embed(
-        title="Levels Imported",
-        description=f"Imported {len(totals)} members. Anyone who already had more XP here kept it.",
-        fields=fields + [("Imported By", interaction.user.mention, False)],
+        title="Level Role Removed",
+        description=f"{role.mention} is no longer a level role, and was taken off the members who had it.",
+        fields=[
+            ("Members Updated", str(changed), True),
+            ("Removed By", interaction.user.mention, True),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="levelrole-list", description="Show which roles you get at which levels")
+@app_commands.guild_only()
+async def levelrole_list(interaction: discord.Interaction):
+    rows = level_role_rows(interaction.guild.id)
+    if not rows:
+        description = "No level roles have been set up yet."
+    else:
+        description = "\n".join(
+            f"**Level {level}** → "
+            f"{f'<@&{role_id}>' if interaction.guild.get_role(role_id) else '*(deleted role)*'}"
+            for level, role_id in rows
+        )
+    await interaction.response.send_message(
+        embed=info_embed(title="Level Roles", description=description)
+    )
+
+
+@bot.tree.command(name="levelreset", description="Reset everyone's XP and levels in this server")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(confirm="Turn this on to confirm. This deletes everyone's XP and can't be undone.")
+async def levelreset(interaction: discord.Interaction, confirm: bool = False):
+    if not confirm:
+        await fail(interaction, "This deletes **everyone's** XP and levels and can't be undone. "
+                                "Run the command again with **confirm** turned on if you're sure.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    count = reset_levels(guild.id)
+    for key in [k for k in last_xp_gain if k[0] == guild.id]:
+        del last_xp_gain[key]
+    changed = await sync_level_roles(guild)  # everyone is level 0 now, so level roles come off
+
+    embed = info_embed(
+        title="Levels Reset",
+        description="Everyone is back to level 0.",
+        fields=[
+            ("Members Reset", str(count), True),
+            ("Roles Updated", str(changed), True),
+            ("Reset By", interaction.user.mention, False),
+        ],
     )
     await interaction.followup.send(embed=embed)
     await send_log(guild, embed)
