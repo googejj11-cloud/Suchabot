@@ -1345,16 +1345,32 @@ async def countingset(interaction: discord.Interaction, channel: discord.TextCha
         await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
         return
 
-    state = set_counting_channel(interaction.guild.id, channel.id)
+    guild = interaction.guild
+    row = db.execute("SELECT channel_id FROM counting WHERE guild_id = ?", (guild.id,)).fetchone()
+    old_id = row[0] if row and row[0] != channel.id else None
+    state = set_counting_channel(guild.id, channel.id)
+
+    fields = [
+        ("Next Number", str(state["current_count"] + 1), True),
+        ("High Score", str(state["high_score"]), True),
+        ("Set By", interaction.user.mention, False),
+    ]
+    if old_id:
+        fields.insert(0, ("Previous Channel", f"<#{old_id}>", False))
     embed = info_embed(
         title="Counting Channel Set",
         description=f"People can now count in {channel.mention}.",
-        fields=[
-            ("Next Number", str(state["current_count"] + 1), True),
-            ("High Score", str(state["high_score"]), True),
-            ("Set By", interaction.user.mention, False),
-        ],
+        fields=fields,
     )
+    old_channel = guild.get_channel(old_id) if old_id else None
+    if old_channel is not None:  # tell people in the old channel where counting went
+        try:
+            await old_channel.send(embed=info_embed(
+                title="Counting Moved",
+                description=f"Counting has moved to {channel.mention}. Messages here no longer count.",
+            ))
+        except discord.HTTPException:
+            pass
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
 
@@ -1522,8 +1538,19 @@ async def levels_on_message(message):
     old_xp, new_xp = add_xp(message.guild.id, message.author.id, random.randint(15, 25))
     new_level = level_from_xp(new_xp)[0]
     if new_level > level_from_xp(old_xp)[0]:
-        new_role, _ = await apply_level_role(message.author, new_level)
+        new_role, removed = await apply_level_role(message.author, new_level)
         await announce_level_up(message, new_level, new_role)
+        if new_role or removed:
+            fields = []
+            if new_role:
+                fields.append(("Role Added", new_role.mention, True))
+            if removed:
+                fields.append(("Role Removed", role_list(removed), True))
+            await send_log(message.guild, log_embed(
+                "Level Role Updated", user=message.author,
+                description=f"{message.author.mention} reached **level {new_level}**.",
+                fields=fields,
+            ))
 
 
 @bot.tree.command(name="rank", description="Check your rank, or another member's")
@@ -1595,15 +1622,20 @@ async def levelset(interaction: discord.Interaction, user: discord.Member,
 
     old_level = level_from_xp(get_xp(interaction.guild.id, user.id))[0]
     set_xp(interaction.guild.id, user.id, total_xp_for_level(level))
-    await apply_level_role(user, level)
+    added, removed = await apply_level_role(user, level)
 
+    fields = [
+        ("User", user.mention, True),
+        ("Moderator", interaction.user.mention, True),
+        ("Level", f"{old_level} → {level}", False),
+    ]
+    if added:
+        fields.append(("Role Added", added.mention, True))
+    if removed:
+        fields.append(("Role Removed", role_list(removed), True))
     embed = info_embed(
         title="Level Set",
-        fields=[
-            ("User", user.mention, True),
-            ("Moderator", interaction.user.mention, True),
-            ("Level", f"{old_level} → {level}", False),
-        ],
+        fields=fields,
         thumbnail=user.display_avatar.url,
     )
     await interaction.response.send_message(embed=embed)
@@ -1630,12 +1662,16 @@ async def levelchannelset(interaction: discord.Interaction,
             await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
             return
 
+    old_id = level_channels.get(interaction.guild.id)
     set_level_channel(interaction.guild.id, channel.id if channel else None)
     embed = info_embed(
         title="Level Channel Set" if channel else "Level Channel Reset",
         description=(f"Level-ups will be announced in {channel.mention}." if channel
                      else "Level-ups will be announced in the channel the member is chatting in."),
-        fields=[("Set By", interaction.user.mention, True)],
+        fields=[
+            ("Previous", f"<#{old_id}>" if old_id else "Not set (announced where they chat)", True),
+            ("Set By", interaction.user.mention, True),
+        ],
     )
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
@@ -1757,6 +1793,7 @@ async def levelrole_add(interaction: discord.Interaction, role: discord.Role,
 @app_commands.checks.has_permissions(administrator=True)
 @app_commands.describe(role="The level role to remove")
 async def levelrole_remove(interaction: discord.Interaction, role: discord.Role):
+    level = next((lvl for lvl, rid in level_role_rows(interaction.guild.id) if rid == role.id), None)
     if not remove_level_role(interaction.guild.id, role.id):
         await fail(interaction, f"{role.mention} isn't a level role.")
         return
@@ -1768,6 +1805,7 @@ async def levelrole_remove(interaction: discord.Interaction, role: discord.Role)
         title="Level Role Removed",
         description=f"{role.mention} is no longer a level role, and was taken off the members who had it.",
         fields=[
+            ("Level It Was For", str(level), True),
             ("Members Updated", str(changed), True),
             ("Removed By", interaction.user.mention, True),
         ],
@@ -1845,15 +1883,28 @@ async def setlogs(interaction: discord.Interaction, channel: discord.TextChannel
         await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
         return
 
-    set_log_channel(interaction.guild.id, channel.id)
+    guild = interaction.guild
+    old_id = log_channels.get(guild.id)
+    moved = bool(old_id) and old_id != channel.id
+    set_log_channel(guild.id, channel.id)
+
+    fields = [("Set By", interaction.user.mention, True)]
+    if moved:
+        fields.insert(0, ("Previous Channel", f"<#{old_id}>", True))
     embed = info_embed(
-        title="Logging Enabled",
+        title="Logging Moved" if moved else "Logging Enabled",
         description=f"Server activity will now be logged in {channel.mention}.",
-        fields=[("Set By", interaction.user.mention, True)],
+        fields=fields,
     )
     await interaction.response.send_message(embed=embed)
     if channel.id != interaction.channel_id:
-        await send_log(interaction.guild, embed)
+        await send_log(guild, embed)  # first message in the new log channel
+    old_channel = guild.get_channel(old_id) if moved else None
+    if old_channel is not None:  # leave a note in the old log channel too
+        try:
+            await old_channel.send(embed=embed)
+        except discord.HTTPException:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1969,17 +2020,18 @@ async def on_member_update(before, after):
     removed = [r for r in before.roles if r not in after.roles]
     if added or removed:
         entry = await audit_executor(guild, discord.AuditLogAction.member_role_update, after.id)
-        fields = []
-        if added:
-            fields.append(("Roles Added", role_list(added), False))
-        if removed:
-            fields.append(("Roles Removed", role_list(removed), False))
-        if entry and entry.user:
-            fields.append(("Responsible", entry.user.mention, False))
-        await send_log(guild, log_embed(
-            "Roles Updated", user=after,
-            description=f"{after.mention}'s roles were changed.", fields=fields,
-        ))
+        if not by_bot(entry):  # level roles given by this bot are logged as "Level Role Updated"
+            fields = []
+            if added:
+                fields.append(("Roles Added", role_list(added), False))
+            if removed:
+                fields.append(("Roles Removed", role_list(removed), False))
+            if entry and entry.user:
+                fields.append(("Responsible", entry.user.mention, False))
+            await send_log(guild, log_embed(
+                "Roles Updated", user=after,
+                description=f"{after.mention}'s roles were changed.", fields=fields,
+            ))
 
     if before.timed_out_until != after.timed_out_until:
         active = after.timed_out_until is not None and after.timed_out_until > discord.utils.utcnow()
