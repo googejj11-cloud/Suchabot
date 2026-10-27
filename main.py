@@ -22,7 +22,7 @@ COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 # The status under the bot's name: "Watching <this text>". Max 128 characters.
 # Change "watching" to playing, listening or competing if you prefer.
 ACTIVITY_TYPE = discord.ActivityType.watching
-ACTIVITY_TEXT = "/help | levels, counting & moderation"
+ACTIVITY_TEXT = "Watching The Tuna Inc Complex"
 
 intents = discord.Intents.default()
 intents.members = True          # privileged: join/leave/role/nickname logs
