@@ -1,4 +1,5 @@
 import asyncio
+import colorsys
 import io
 import os
 import random
@@ -21,7 +22,7 @@ COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 # The status under the bot's name: "Watching <this text>". Max 128 characters.
 # Change "watching" to playing, listening or competing if you prefer.
 ACTIVITY_TYPE = discord.ActivityType.watching
-ACTIVITY_TEXT = "Watching The Tuna Inc Complex"
+ACTIVITY_TEXT = "/help | levels, counting & moderation"
 
 intents = discord.Intents.default()
 intents.members = True          # privileged: join/leave/role/nickname logs
@@ -314,6 +315,59 @@ def set_welcome_channel(guild_id, channel_id):
         welcome_channels[guild_id] = channel_id
     else:
         welcome_channels.pop(guild_id, None)
+
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS colour_roles ("
+    "guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, PRIMARY KEY (guild_id, role_id))"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS colour_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER)"
+)
+db.commit()
+
+
+def colour_role_ids(guild_id):
+    """Colour role IDs in the order they were added."""
+    rows = db.execute(
+        "SELECT role_id FROM colour_roles WHERE guild_id = ? ORDER BY rowid", (guild_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def add_colour_role(guild_id, role_id):
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO colour_roles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def remove_colour_role(guild_id, role_id):
+    cursor = db.execute(
+        "DELETE FROM colour_roles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def get_colour_panel(guild_id):
+    """(channel_id, message_id) of the colour dropdown message, or None."""
+    row = db.execute(
+        "SELECT channel_id, message_id FROM colour_settings WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    return row if row and row[0] and row[1] else None
+
+
+def set_colour_panel(guild_id, channel_id, message_id):
+    db.execute(
+        "INSERT INTO colour_settings (guild_id, channel_id, message_id) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
+        "message_id = excluded.message_id",
+        (guild_id, channel_id, message_id),
+    )
+    db.commit()
 
 
 def ranked_members(guild):
@@ -640,6 +694,9 @@ async def moderate(interaction, member, action, past, reason,
 # ---------------------------------------------------------------------------
 @bot.event
 async def setup_hook():
+    # re-attach the colour dropdowns after a restart (the second ID covers panels from earlier versions)
+    bot.add_view(ColourView())
+    bot.add_view(ColourView(custom_id=LEGACY_COLOUR_SELECT_ID))
     for synced in await bot.tree.sync():
         command_mentions[synced.name] = synced.mention
 
@@ -1807,13 +1864,13 @@ async def sync_level_roles(guild, extra_remove=()):
     return changed
 
 
-async def check_role_usable(interaction, role):
+async def check_role_usable(interaction, role, purpose="level role"):
     """Return an error message if the bot can't hand this role out, else None."""
     me = interaction.guild.me
     if role.is_default() or role.managed:
-        return "That role can't be used as a level role (it's @everyone or managed by a bot or integration)."
+        return f"That role can't be used as a {purpose} (it's @everyone or managed by a bot or integration)."
     if not me.guild_permissions.manage_roles:
-        return "I need the **Manage Roles** permission to hand out level roles."
+        return f"I need the **Manage Roles** permission to hand out {purpose}s."
     if role >= me.top_role:
         return (f"My highest role needs to be above {role.mention}, otherwise I can't give it out. "
                 "Drag my role higher in Server Settings → Roles.")
@@ -1830,6 +1887,10 @@ async def levelrole_add(interaction: discord.Interaction, role: discord.Role,
     error = await check_role_usable(interaction, role)
     if error:
         await fail(interaction, error)
+        return
+
+    if role.id in colour_role_ids(interaction.guild.id):
+        await fail(interaction, f"{role.mention} is a colour role, so it can't be a level role too.")
         return
 
     await interaction.response.defer()
@@ -1998,6 +2059,321 @@ async def welcomeset(interaction: discord.Interaction, channel: Optional[discord
             embed=welcome_embed(interaction.user),
             ephemeral=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Colour roles: members pick one colour from a dropdown
+# ---------------------------------------------------------------------------
+MAX_COLOURS = 24  # a dropdown holds 25 options, and one of them is "No colour"
+# Colour roles can be picked by anyone, so they must not carry moderation powers.
+RISKY_PERMISSIONS = (
+    "administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages",
+    "manage_nicknames", "manage_webhooks", "manage_threads", "manage_events", "manage_expressions",
+    "kick_members", "ban_members", "moderate_members", "mention_everyone", "view_audit_log",
+)
+COLOUR_SELECT_ID = "colour_roles:select"
+LEGACY_COLOUR_SELECT_ID = "colour_roles"  # dropdowns posted by earlier versions of the bot
+
+
+def risky_permissions(role):
+    return [name.replace("_", " ") for name in RISKY_PERMISSIONS if getattr(role.permissions, name, False)]
+
+
+def colour_emoji(color):
+    """A coloured circle that roughly matches the role's colour."""
+    if color.value == 0:
+        return "⚪"
+    hue, saturation, value = colorsys.rgb_to_hsv(color.r / 255, color.g / 255, color.b / 255)
+    hue *= 360
+    if value < 0.25:
+        return "⚫"
+    if saturation < 0.18:
+        return "⚪"
+    if hue < 45 and value < 0.6:
+        return "🟤"
+    if hue < 15 or hue >= 345:
+        return "🔴"
+    if hue < 45:
+        return "🟠"
+    if hue < 70:
+        return "🟡"
+    if hue < 170:
+        return "🟢"
+    if hue < 260:
+        return "🔵"
+    return "🟣"
+
+
+async def handle_colour_choice(interaction, choice):
+    guild, member = interaction.guild, interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    async def reply(text):
+        await interaction.followup.send(embed=make_embed(text), ephemeral=True)
+
+    colours = {}
+    for role_id in colour_role_ids(guild.id):
+        role = guild.get_role(role_id)
+        if role is not None:
+            colours[role_id] = role
+
+    target = None
+    if choice != "none":
+        target = colours.get(int(choice)) if choice.isdigit() else None
+        if target is None:
+            await reply("That colour isn't available any more. Please pick again from the updated list.")
+            return
+        if risky_permissions(target):  # re-checked now, in case the role was changed after it was added
+            await reply("I can't give you that role, it has moderation permissions.")
+            return
+
+    # one colour at a time: drop every other colour role they hold
+    remove = [r for r in member.roles if r.id in colours and (target is None or r.id != target.id)]
+    add = target if target is not None and target not in member.roles else None
+    try:
+        if remove:
+            await member.remove_roles(*remove, reason="Colour role change")
+        if add:
+            await member.add_roles(add, reason="Picked a colour role")
+    except discord.HTTPException:
+        await reply("I couldn't change your colour. Ask an admin to check that my role is above the colour roles.")
+        return
+
+    if target is None:
+        await reply("Your colour has been removed." if remove else "You don't have a colour right now.")
+    elif add is None:
+        await reply(f"You already have {target.mention}.")
+    else:
+        await reply(f"You now have {target.mention}.")
+
+    if add or remove:
+        fields = []
+        if add:
+            fields.append(("Colour Added", add.mention, True))
+        if remove:
+            fields.append(("Colour Removed", role_list(remove), True))
+        await send_log(guild, log_embed(
+            "Colour Role Updated", user=member,
+            description=f"{member.mention} changed their colour.", fields=fields,
+        ))
+
+
+class ColourSelect(discord.ui.Select):
+    def __init__(self, options=None, custom_id=COLOUR_SELECT_ID):
+        super().__init__(
+            custom_id=custom_id,  # fixed ID, so the dropdown keeps working after restarts
+            placeholder="Choose your colour...",
+            min_values=1,
+            max_values=1,
+            options=options or [discord.SelectOption(label="Loading...", value="none")],
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await handle_colour_choice(interaction, interaction.data["values"][0])
+
+
+class ColourView(discord.ui.View):
+    def __init__(self, options=None, custom_id=COLOUR_SELECT_ID):
+        super().__init__(timeout=None)
+        self.add_item(ColourSelect(options, custom_id))
+
+
+def colour_panel_contents(guild):
+    """(embed, view) for the colour dropdown message. The view is None if there are no colours yet."""
+    roles = [guild.get_role(rid) for rid in colour_role_ids(guild.id)]
+    roles = [role for role in roles if role is not None]
+    if not roles:
+        return info_embed(title="Colour Roles", description="No colours have been added yet."), None
+
+    options = [discord.SelectOption(label="No colour", value="none",
+                                    description="Remove your colour role", emoji="❌")]
+    options += [
+        discord.SelectOption(label=clip(role.name, 100), value=str(role.id), emoji=colour_emoji(role.color))
+        for role in roles
+    ]
+    embed = info_embed(
+        title="Colour Roles",
+        description="Pick a colour from the dropdown below to get that role.\n"
+                    "You can only have one colour at a time, and a new pick replaces your old one.",
+        fields=[("Available Colours", "\n".join(f"{colour_emoji(r.color)} {r.mention}" for r in roles), False)],
+    )
+    return embed, ColourView(options)
+
+
+async def refresh_colour_panel(guild):
+    """Rebuild the dropdown message. Returns "updated", "none" (no panel set up) or "missing"."""
+    panel = get_colour_panel(guild.id)
+    if panel is None:
+        return "none"
+    channel = guild.get_channel(panel[0])
+    if channel is None:
+        return "missing"
+    embed, view = colour_panel_contents(guild)
+    try:
+        message = await channel.fetch_message(panel[1])
+        await message.edit(embed=embed, view=view)
+    except discord.HTTPException:
+        return "missing"
+    return "updated"
+
+
+def panel_status(status):
+    return {
+        "updated": "The dropdown was updated.",
+        "none": f"No colour channel is set yet. Use {mention_for('colourset')} to post the dropdown.",
+        "missing": f"I couldn't find the dropdown message. Use {mention_for('colourset')} to post it again.",
+    }[status]
+
+
+@bot.tree.command(name="colourset", description="Set the channel for the colour role dropdown")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="Where to post the colour role dropdown")
+async def colourset(interaction: discord.Interaction, channel: discord.TextChannel):
+    me = interaction.guild.me
+    perms = channel.permissions_for(me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+    if not me.guild_permissions.manage_roles:
+        await fail(interaction, "I need the **Manage Roles** permission to hand out colour roles.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    old = get_colour_panel(guild.id)
+    embed, view = colour_panel_contents(guild)
+    kwargs = {"embed": embed}
+    if view is not None:
+        kwargs["view"] = view
+    try:
+        message = await channel.send(**kwargs)
+    except discord.HTTPException:
+        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        return
+    set_colour_panel(guild.id, channel.id, message.id)
+
+    if old and old[1] != message.id:  # remove the old dropdown so there's only one
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            try:
+                await (await old_channel.fetch_message(old[1])).delete()
+            except discord.HTTPException:
+                pass
+
+    count = len(colour_role_ids(guild.id))
+    fields = [("Channel", channel.mention, True), ("Colours", str(count), True)]
+    if old and old[0] != channel.id:
+        fields.append(("Previous Channel", f"<#{old[0]}>", True))
+    fields.append(("Set By", interaction.user.mention, False))
+    result = info_embed(
+        title="Colour Channel Set",
+        description=(f"The colour role dropdown is now in {channel.mention}." if count
+                     else f"The colour role panel is now in {channel.mention}. "
+                          f"Use {mention_for('addcolour')} to add the colours people can pick."),
+        fields=fields,
+    )
+    await interaction.followup.send(embed=result)
+    await send_log(guild, result)
+
+
+@bot.tree.command(name="addcolour", description="Add a role to the colour role dropdown")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The colour role members will be able to pick")
+async def addcolour(interaction: discord.Interaction, role: discord.Role):
+    guild = interaction.guild
+    error = await check_role_usable(interaction, role, "colour role")
+    if not error:
+        risky = risky_permissions(role)
+        if risky:
+            error = (f"{role.mention} has powerful permissions ({', '.join(risky[:4])}"
+                     f"{'...' if len(risky) > 4 else ''}) and anyone can pick colour roles. "
+                     "Use a role that only changes colour.")
+        elif role.id in [rid for _, rid in level_role_rows(guild.id)]:
+            error = f"{role.mention} is already a level role, so it can't also be a colour role."
+        elif role.id in colour_role_ids(guild.id):
+            error = f"{role.mention} is already a colour role."
+        elif len(colour_role_ids(guild.id)) >= MAX_COLOURS:
+            error = f"You can have at most {MAX_COLOURS} colour roles."
+    if error:
+        await fail(interaction, error)
+        return
+
+    await interaction.response.defer()
+    add_colour_role(guild.id, role.id)
+    status = await refresh_colour_panel(guild)
+
+    embed = info_embed(
+        title="Colour Role Added",
+        description=f"Members can now pick {role.mention} from the colour dropdown.",
+        fields=[
+            ("Role", role.mention, True),
+            ("Colours Available", str(len(colour_role_ids(guild.id))), True),
+            ("Dropdown", panel_status(status), False),
+            ("Added By", interaction.user.mention, False),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="removecolour", description="Remove a role from the colour role dropdown")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The colour role to remove")
+async def removecolour(interaction: discord.Interaction, role: discord.Role):
+    guild = interaction.guild
+    if not remove_colour_role(guild.id, role.id):
+        await fail(interaction, f"{role.mention} isn't a colour role.")
+        return
+
+    await interaction.response.defer()
+    stripped = 0
+    for member in list(role.members):  # it's no longer a colour option, so take it off the people who picked it
+        try:
+            await member.remove_roles(role, reason="Colour role removed from the dropdown")
+            stripped += 1
+        except discord.HTTPException:
+            pass
+    status = await refresh_colour_panel(guild)
+
+    embed = info_embed(
+        title="Colour Role Removed",
+        description=f"{role.mention} is no longer in the colour dropdown.",
+        fields=[
+            ("Taken Off", f"{stripped} members", True),
+            ("Colours Available", str(len(colour_role_ids(guild.id))), True),
+            ("Dropdown", panel_status(status), False),
+            ("Removed By", interaction.user.mention, False),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.listen("on_guild_role_delete")
+async def colour_role_deleted(role):
+    if remove_colour_role(role.guild.id, role.id):  # a deleted role can't stay in the dropdown
+        await refresh_colour_panel(role.guild)
+
+
+@bot.listen("on_guild_role_update")
+async def colour_role_updated(before, after):
+    if after.id in colour_role_ids(after.guild.id) and (before.name != after.name or before.color != after.color):
+        await refresh_colour_panel(after.guild)  # keep dropdown names and emojis current
 
 
 # ---------------------------------------------------------------------------
