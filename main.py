@@ -2758,11 +2758,6 @@ class TicketPanelView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(TicketTypeSelect())
 
-    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.primary, custom_id="ticket:open")
-    async def open_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await open_ticket(interaction)
-
-
 class TicketControlView(discord.ui.View):
     def __init__(self, claimed_by_name=None):
         super().__init__(timeout=None)
