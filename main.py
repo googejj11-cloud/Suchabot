@@ -3748,9 +3748,11 @@ async def unverifiedrole(interaction: discord.Interaction, role: Optional[discor
     await interaction.response.send_message(embed=embed)
     await send_log(guild, embed)
 
-    # ---------------------------------------------------------------------------
-# Events: scheduled events with live "in 15 minutes" timestamps and a ping at start time
-# Paste this block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+# Events: scheduled events with live "in 15 minutes" timestamps, Join / Cancel buttons
+# and a ping at start time.
+# Paste this block into main.py just above the "/setlogs" section.
+# (If you pasted the first events block, DELETE it first and replace it with this one.)
 # ---------------------------------------------------------------------------
 from discord.ext import tasks
 
@@ -3779,9 +3781,16 @@ db.execute(
     )
     """
 )
+db.execute(
+    "CREATE TABLE IF NOT EXISTS event_attendees ("
+    "event_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (event_id, user_id))"
+)
 db.commit()
 
 EVENT_COLUMNS = "id, guild_id, title, description, hosts, prize, start_ts, creator_id, channel_id, message_id, status"
+# Blank characters on the last line make Discord draw the embed at full width.
+# Make the number bigger/smaller to taste, or set it to "" to turn the widening off.
+EVENT_WIDTH_PADDING = "\u2800" * 60
 
 
 def event_dict(row):
@@ -3793,6 +3802,15 @@ def get_event(guild_id, event_id):
         f"SELECT {EVENT_COLUMNS} FROM events WHERE guild_id = ? AND id = ?", (guild_id, event_id)
     ).fetchone()
     return event_dict(row) if row else None
+
+
+def get_event_by_message(message_id):
+    row = db.execute(f"SELECT {EVENT_COLUMNS} FROM events WHERE message_id = ?", (message_id,)).fetchone()
+    return event_dict(row) if row else None
+
+
+def attendee_count(event_id):
+    return db.execute("SELECT COUNT(*) FROM event_attendees WHERE event_id = ?", (event_id,)).fetchone()[0]
 
 
 def get_event_settings(guild_id):
@@ -3827,6 +3845,16 @@ def can_host_events(member):
     return any(role.id in ids for role in member.roles)
 
 
+def can_manage_event(member, event):
+    """Who may cancel an event: anyone with an event host role (or admin), the person who
+    scheduled it, and the hosts listed on it."""
+    return (
+        can_host_events(member)
+        or member.id == event["creator_id"]
+        or str(member.id) in event["hosts"].split(",")
+    )
+
+
 def parse_event_time(text):
     """'45m', '2h', '1h30m', '1d' (from now) or a UTC date like '2026-11-01 18:00' or '01/11/2026 18:00'.
     Returns a unix timestamp, or None if it can't be understood."""
@@ -3851,12 +3879,64 @@ def event_embed(event, status="scheduled"):
         when = ("Started", f"<t:{stamp}:R>")
     else:
         when = ("Cancelled", "This event was cancelled.")
-    embed = discord.Embed(title=event["title"], description=event["description"], color=COLOR)
+    embed = discord.Embed(
+        title=event["title"],
+        description=f"{event['description']}\n{EVENT_WIDTH_PADDING}" if EVENT_WIDTH_PADDING else event["description"],
+        color=COLOR,
+    )
     embed.add_field(name="Host(s)", value=hosts, inline=True)
     embed.add_field(name="Prize", value=event["prize"], inline=True)
+    embed.add_field(name="Attending", value=f"👥 {attendee_count(event['id'])}", inline=True)
     embed.add_field(name=when[0], value=when[1], inline=False)
     embed.set_footer(text=f"Event ID: {event['id']} • Sent via {bot.user.name}")
     return embed
+
+
+# --- Buttons on the event post ----------------------------------------------
+class EventView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Join Event", style=discord.ButtonStyle.success, custom_id="event:join")
+    async def join_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = get_event_by_message(interaction.message.id)
+        if event is None or event["status"] != "scheduled":
+            await fail(interaction, "This event has already started or been cancelled.")
+            return
+
+        user_id = interaction.user.id
+        joined = db.execute(
+            "SELECT 1 FROM event_attendees WHERE event_id = ? AND user_id = ?", (event["id"], user_id)
+        ).fetchone()
+        if joined:  # pressing the button again leaves the event
+            db.execute("DELETE FROM event_attendees WHERE event_id = ? AND user_id = ?", (event["id"], user_id))
+            text = f"You're no longer attending **{event['title']}**."
+        else:
+            db.execute("INSERT INTO event_attendees (event_id, user_id) VALUES (?, ?)", (event["id"], user_id))
+            text = f"You're attending **{event['title']}**! Press the button again if you change your mind."
+        db.commit()
+
+        await interaction.response.edit_message(embed=event_embed(event))  # refreshes the counter
+        await interaction.followup.send(embed=make_embed(text), ephemeral=True)
+
+    @discord.ui.button(label="Cancel Event", style=discord.ButtonStyle.danger, custom_id="event:cancel")
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = get_event_by_message(interaction.message.id)
+        if event is None or event["status"] != "scheduled":
+            await fail(interaction, "This event has already started or been cancelled.")
+            return
+        if not isinstance(interaction.user, discord.Member) or not can_manage_event(interaction.user, event):
+            await fail(interaction, "Only event hosts can cancel events.")
+            return
+
+        db.execute("UPDATE events SET status = 'cancelled' WHERE id = ?", (event["id"],))
+        db.commit()
+        await interaction.response.edit_message(embed=event_embed(event, "cancelled"), view=None)
+        await send_log(interaction.guild, info_embed(
+            title="Event Cancelled",
+            description=f"**{event['title']}** was cancelled.",
+            fields=[("Event ID", str(event["id"]), True), ("Cancelled By", interaction.user.mention, True)],
+        ))
 
 
 # --- Starting events ---------------------------------------------------------
@@ -3866,9 +3946,11 @@ async def announce_event_start(event, late):
     if channel is None:
         return
 
-    if event["message_id"]:  # mark the original post as started
+    if event["message_id"]:  # mark the original post as started and remove its buttons
         try:
-            await channel.get_partial_message(event["message_id"]).edit(embed=event_embed(event, "started"))
+            await channel.get_partial_message(event["message_id"]).edit(
+                embed=event_embed(event, "started"), view=None
+            )
         except discord.HTTPException:
             pass
     if late:  # the bot was offline when it was due, so don't ping long after the fact
@@ -3888,6 +3970,7 @@ async def announce_event_start(event, late):
         fields=[
             ("Host(s)", " ".join(f"<@{h}>" for h in event["hosts"].split(",") if h), True),
             ("Prize", event["prize"], True),
+            ("Attending", f"👥 {attendee_count(event['id'])}", True),
         ],
     )
     try:
@@ -3924,6 +4007,7 @@ async def before_check_events():
 @bot.listen("on_ready")
 async def start_event_loop():
     if not check_events.is_running():
+        bot.add_view(EventView())  # keeps the Join / Cancel buttons working after restarts
         check_events.start()
 
 
@@ -3990,7 +4074,7 @@ async def eventadd(interaction: discord.Interaction,
     event = get_event(guild.id, event_id)
 
     try:
-        message = await channel.send(embed=event_embed(event))
+        message = await channel.send(embed=event_embed(event), view=EventView())
     except discord.HTTPException:
         db.execute("DELETE FROM events WHERE id = ?", (event_id,))
         db.commit()
@@ -4021,9 +4105,8 @@ async def eventcancel(interaction: discord.Interaction, event_id: app_commands.R
     if event is None or event["status"] != "scheduled":
         await fail(interaction, f"There's no upcoming event with ID {event_id}.")
         return
-    is_admin = interaction.user.guild_permissions.administrator
-    if not is_admin and interaction.user.id != event["creator_id"]:
-        await fail(interaction, "Only the person who scheduled the event, or an administrator, can cancel it.")
+    if not can_manage_event(interaction.user, event):
+        await fail(interaction, "Only event hosts can cancel events.")
         return
 
     db.execute("UPDATE events SET status = 'cancelled' WHERE id = ?", (event_id,))
@@ -4031,7 +4114,9 @@ async def eventcancel(interaction: discord.Interaction, event_id: app_commands.R
     channel = guild.get_channel(event["channel_id"])
     if channel is not None and event["message_id"]:
         try:
-            await channel.get_partial_message(event["message_id"]).edit(embed=event_embed(event, "cancelled"))
+            await channel.get_partial_message(event["message_id"]).edit(
+                embed=event_embed(event, "cancelled"), view=None
+            )
         except discord.HTTPException:
             pass
     embed = info_embed(
