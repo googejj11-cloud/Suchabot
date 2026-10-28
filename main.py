@@ -698,6 +698,7 @@ async def setup_hook():
     bot.add_view(ColourView(custom_id=LEGACY_COLOUR_SELECT_ID))
     bot.add_view(TicketPanelView())     # new
     bot.add_view(TicketControlView())   # new
+    bot.add_view(HoneypotView())
     for synced in await bot.tree.sync():
         command_mentions[synced.name] = synced.mention
 
@@ -2981,6 +2982,245 @@ async def setrules(interaction: discord.Interaction, channel: discord.TextChanne
         ],
     )
     await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+# ---------------------------------------------------------------------------
+# Honeypot: anyone who sends a message in the honeypot channel is kicked
+# Paste this block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+db.execute(
+    "CREATE TABLE IF NOT EXISTS honeypot ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, "
+    "kicks INTEGER NOT NULL DEFAULT 0)"
+)
+db.commit()
+
+# channel_id -> guild_id for every active honeypot channel (kept in memory for speed)
+honeypot_channels = {
+    channel_id: guild_id
+    for guild_id, channel_id in db.execute(
+        "SELECT guild_id, channel_id FROM honeypot WHERE channel_id IS NOT NULL"
+    )
+}
+honeypot_busy = set()        # user IDs being kicked right now (spam bots send many messages at once)
+honeypot_refreshing = set()  # guild IDs with a counter-button update already scheduled
+
+
+def get_honeypot(guild_id):
+    """(channel_id, message_id, kicks) or None."""
+    return db.execute(
+        "SELECT channel_id, message_id, kicks FROM honeypot WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+
+
+def honeypot_exempt(member):
+    """Staff are never kicked, so a moderator typing in the channel by accident is safe."""
+    perms = member.guild_permissions
+    return (
+        member.id == member.guild.owner_id
+        or perms.administrator
+        or perms.kick_members
+        or perms.manage_messages
+        or perms.moderate_members
+    )
+
+
+def honeypot_embed():
+    embed = discord.Embed(
+        title="DO NOT SEND MESSAGES IN THIS CHANNEL",
+        description="This channel is used to catch spam bots. Any messages sent here will result in **a kick**.",
+        color=COLOR,
+    )
+    embed.set_thumbnail(url=bot.user.display_avatar.url)
+    return embed
+
+
+class HoneypotView(discord.ui.View):
+    def __init__(self, kicks=0):
+        super().__init__(timeout=None)
+        self.stats_button.label = f"Kicks: {kicks:,}"
+
+    @discord.ui.button(label="Kicks: 0", emoji="🍯", style=discord.ButtonStyle.secondary,
+                       custom_id="honeypot:stats")
+    async def stats_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        row = get_honeypot(guild.id) if guild else None
+        if row is None:
+            await fail(interaction, "The honeypot isn't set up in this server.")
+            return
+
+        servers, total = db.execute(
+            "SELECT COUNT(CASE WHEN channel_id IS NOT NULL THEN 1 END), COALESCE(SUM(kicks), 0) FROM honeypot"
+        ).fetchone()
+        channel_line = f"<#{row[0]}>" if row[0] else "*(honeypot is off)*"
+        embed = info_embed(
+            title="Honeypot Statistics",
+            description=(
+                "**Server Stats:**\n"
+                f"Total kicked in this server: `{row[2]:,}`\n"
+                f"• {channel_line}: `{row[2]:,}`\n\n"
+                "**Global Stats:**\n"
+                f"Total servers: `{servers:,}`\n"
+                f"Total kicks: `{total:,}`"
+            ),
+            thumbnail=bot.user.display_avatar.url,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+async def refresh_honeypot_panel(guild):
+    """Update the 'Kicks: N' button. Waits a few seconds so a raid doesn't hit Discord's edit rate limit."""
+    if guild.id in honeypot_refreshing:
+        return
+    honeypot_refreshing.add(guild.id)
+    try:
+        await asyncio.sleep(3)
+        row = get_honeypot(guild.id)
+        channel = guild.get_channel(row[0]) if row and row[0] else None
+        if channel is None or not row[1]:
+            return
+        try:
+            message = channel.get_partial_message(row[1])
+            await message.edit(embed=honeypot_embed(), view=HoneypotView(row[2]))
+        except discord.HTTPException:
+            pass
+    finally:
+        honeypot_refreshing.discard(guild.id)
+
+
+@bot.listen("on_message")
+async def honeypot_on_message(message):
+    guild = message.guild
+    if guild is None or message.author.bot or message.channel.id not in honeypot_channels:
+        return
+    member = message.author
+    if not isinstance(member, discord.Member) or honeypot_exempt(member):
+        return
+
+    try:
+        await message.delete()  # get rid of whatever they posted
+    except discord.HTTPException:
+        pass
+    if member.id in honeypot_busy:
+        return  # already being kicked (spam bots send several messages at once)
+    honeypot_busy.add(member.id)
+    asyncio.get_running_loop().call_later(10, honeypot_busy.discard, member.id)
+
+    me = guild.me
+    if not me.guild_permissions.kick_members or member.top_role >= me.top_role:
+        return  # can't kick them (my role is too low)
+
+    reason = "Honeypot: sent a message in the honeypot channel"
+    row_id, case = create_case(guild.id, member.id, bot.user.id, "Kick", reason)
+    dm_sent = await send_dm(member, build_case_embed(guild, member, bot.user, "Kick", case, reason))
+    try:
+        await member.kick(reason=f"[Case #{case}] {reason}")
+    except discord.HTTPException:
+        delete_case(row_id)
+        return
+
+    db.execute("UPDATE honeypot SET kicks = kicks + 1 WHERE guild_id = ?", (guild.id,))
+    db.commit()
+    asyncio.create_task(refresh_honeypot_panel(guild))
+    await send_log(guild, log_embed(
+        "Honeypot Triggered", user=member,
+        description=f"{member.mention} sent a message in {message.channel.mention} and was kicked.",
+        fields=[("Case", f"#{case}", True), ("DM Sent", "Yes" if dm_sent else "No", True)],
+    ))
+
+
+@bot.tree.command(name="honeypotset", description="Set the honeypot channel (anyone who types there is kicked)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="The honeypot channel")
+async def honeypotset(interaction: discord.Interaction, channel: discord.TextChannel):
+    me = interaction.guild.me
+    perms = channel.permissions_for(me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+            ("Manage Messages", perms.manage_messages),
+        ) if not ok
+    ]
+    if not me.guild_permissions.kick_members:
+        missing.append("Kick Members (server-wide)")
+    if missing:
+        await fail(interaction, f"I'm missing these permissions: {', '.join(missing)}.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    old = get_honeypot(guild.id)
+    kicks = old[2] if old else 0  # re-setting the channel keeps the kick count
+    try:
+        message = await channel.send(embed=honeypot_embed(), view=HoneypotView(kicks))
+    except discord.HTTPException:
+        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        return
+
+    if old and old[0]:
+        honeypot_channels.pop(old[0], None)  # stop watching the old channel
+    db.execute(
+        "INSERT INTO honeypot (guild_id, channel_id, message_id, kicks) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
+        "message_id = excluded.message_id",
+        (guild.id, channel.id, message.id, kicks),
+    )
+    db.commit()
+    honeypot_channels[channel.id] = guild.id
+
+    if old and old[0] and old[1] and old[1] != message.id:  # remove the old panel
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            try:
+                await old_channel.get_partial_message(old[1]).delete()
+            except discord.HTTPException:
+                pass
+
+    embed = info_embed(
+        title="Honeypot Set",
+        description=f"Anyone who sends a message in {channel.mention} will be kicked.\n"
+                    "Staff (anyone who can kick, manage messages, timeout or administrate) are never kicked.",
+        fields=[
+            ("Channel", channel.mention, True),
+            ("Kicks So Far", f"{kicks:,}", True),
+            ("Set By", interaction.user.mention, False),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="honeypotremove", description="Turn the honeypot off")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def honeypotremove(interaction: discord.Interaction):
+    guild = interaction.guild
+    old = get_honeypot(guild.id)
+    if old is None or not old[0]:
+        await fail(interaction, "The honeypot isn't set up.")
+        return
+
+    honeypot_channels.pop(old[0], None)
+    db.execute("UPDATE honeypot SET channel_id = NULL, message_id = NULL WHERE guild_id = ?", (guild.id,))
+    db.commit()
+    old_channel = guild.get_channel(old[0])
+    if old_channel is not None and old[1]:
+        try:
+            await old_channel.get_partial_message(old[1]).delete()
+        except discord.HTTPException:
+            pass
+
+    embed = info_embed(
+        title="Honeypot Off",
+        description=f"<#{old[0]}> is no longer a honeypot.",
+        fields=[("Turned Off By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
     await send_log(guild, embed)
 
 # ---------------------------------------------------------------------------
