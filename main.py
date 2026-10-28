@@ -3360,9 +3360,14 @@ async def submit_captcha(interaction, session, view, answer):
             attachments=[], view=None,
         )
         await send_log(guild, log_embed(
-            "Member Verified", user=member,
-            description=f"{member.mention} passed the captcha.",
-            fields=[("Role Added", role.mention, True)],
+                       fields = [("Role Added", role.mention, True)]
+           if removed:
+               fields.append(("Role Removed", removed.mention, True))
+           await send_log(guild, log_embed(
+               "Member Verified", user=member,
+               description=f"{member.mention} passed the captcha.",
+               fields=fields,
+           ))
         ))
         return
 
@@ -3553,6 +3558,186 @@ async def verifyset(interaction: discord.Interaction, channel: discord.TextChann
                 ("Set By", interaction.user.mention, False)],
     )
     await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+    # ---------------------------------------------------------------------------
+# Autoroles (given when someone joins) and the unverified role (removed after verifying)
+# Paste this block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+MAX_AUTOROLES = 10
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS autoroles ("
+    "guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, PRIMARY KEY (guild_id, role_id))"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS unverified_settings (guild_id INTEGER PRIMARY KEY, role_id INTEGER)"
+)
+db.commit()
+
+
+def autorole_ids(guild_id):
+    rows = db.execute(
+        "SELECT role_id FROM autoroles WHERE guild_id = ? ORDER BY rowid", (guild_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def get_unverified_role_id(guild_id):
+    row = db.execute(
+        "SELECT role_id FROM unverified_settings WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+@bot.listen("on_member_join")
+async def give_autoroles(member):
+    if member.bot:
+        return
+    guild = member.guild
+    me = guild.me
+    if me is None or not me.guild_permissions.manage_roles:
+        return
+    roles = [
+        role for role in (guild.get_role(rid) for rid in autorole_ids(guild.id))
+        if role is not None and not role.managed and role < me.top_role
+    ]
+    if not roles:
+        return
+    try:
+        await member.add_roles(*roles, reason="Autorole: given when joining the server")
+    except discord.HTTPException:
+        return
+    await send_log(guild, log_embed(
+        "Autorole Given", user=member,
+        description=f"{member.mention} joined and was given their starting roles.",
+        fields=[("Roles Added", role_list(roles), False)],
+    ))
+
+
+@bot.tree.command(name="autoroleadd", description="Give a role to everyone as soon as they join")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The role new members get when they join")
+async def autoroleadd(interaction: discord.Interaction, role: discord.Role):
+    guild = interaction.guild
+    error = await check_role_usable(interaction, role, "autorole")
+    if not error:
+        risky = risky_permissions(role)
+        if risky:
+            error = (f"{role.mention} has powerful permissions ({', '.join(risky[:4])}) and everyone who "
+                     "joins would get it. Use a normal role.")
+        elif role.id in autorole_ids(guild.id):
+            error = f"{role.mention} is already an autorole."
+        elif len(autorole_ids(guild.id)) >= MAX_AUTOROLES:
+            error = f"You can have at most {MAX_AUTOROLES} autoroles."
+    if error:
+        await fail(interaction, error)
+        return
+
+    db.execute("INSERT INTO autoroles (guild_id, role_id) VALUES (?, ?)", (guild.id, role.id))
+    db.commit()
+    embed = info_embed(
+        title="Autorole Added",
+        description=f"New members will get {role.mention} as soon as they join. "
+                    "Members who are already in the server aren't changed.",
+        fields=[("Role", role.mention, True), ("Added By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="autoroleremove", description="Stop giving a role to new members")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The autorole to remove")
+async def autoroleremove(interaction: discord.Interaction, role: discord.Role):
+    cursor = db.execute(
+        "DELETE FROM autoroles WHERE guild_id = ? AND role_id = ?", (interaction.guild.id, role.id)
+    )
+    db.commit()
+    if cursor.rowcount == 0:
+        await fail(interaction, f"{role.mention} isn't an autorole.")
+        return
+    embed = info_embed(
+        title="Autorole Removed",
+        description=f"New members will no longer get {role.mention}.",
+        fields=[("Role", role.mention, True), ("Removed By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="autorolelist", description="Show the roles new members get when they join")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def autorolelist(interaction: discord.Interaction):
+    guild = interaction.guild
+    lines = [f"<@&{rid}>" if guild.get_role(rid) else "*(deleted role)*" for rid in autorole_ids(guild.id)]
+    unverified = get_unverified_role_id(guild.id)
+    embed = info_embed(
+        title="Autoroles",
+        description="\n".join(lines) or "No autoroles have been added yet.",
+        fields=[("Unverified Role", f"<@&{unverified}>" if unverified and guild.get_role(unverified)
+                 else "Not set", False)],
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="unverifiedrole", description="Set the role that is removed once someone is verified")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The role to remove after verifying (leave empty to turn this off)")
+async def unverifiedrole(interaction: discord.Interaction, role: Optional[discord.Role] = None):
+    guild = interaction.guild
+    old_id = get_unverified_role_id(guild.id)
+
+    if role is None:
+        if not old_id:
+            await fail(interaction, "No unverified role is set.")
+            return
+        db.execute("DELETE FROM unverified_settings WHERE guild_id = ?", (guild.id,))
+        db.commit()
+        embed = info_embed(
+            title="Unverified Role Off",
+            description="No role will be removed when members verify.",
+            fields=[("Previous", f"<@&{old_id}>", True), ("Turned Off By", interaction.user.mention, True)],
+        )
+        await interaction.response.send_message(embed=embed)
+        await send_log(guild, embed)
+        return
+
+    error = await check_role_usable(interaction, role, "unverified role")
+    if not error:
+        verify_row = db.execute(
+            "SELECT role_id FROM verify_settings WHERE guild_id = ?", (guild.id,)
+        ).fetchone()
+        if verify_row and verify_row[0] == role.id:
+            error = f"{role.mention} is the role members get when they verify, so it can't also be removed."
+    if error:
+        await fail(interaction, error)
+        return
+
+    db.execute(
+        "INSERT INTO unverified_settings (guild_id, role_id) VALUES (?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET role_id = excluded.role_id",
+        (guild.id, role.id),
+    )
+    db.commit()
+
+    description = f"{role.mention} will be taken off members when they pass verification."
+    if role.id not in autorole_ids(guild.id):
+        description += (f"\n\nTip: use {mention_for('autoroleadd')} with this role so new members "
+                        "get it as soon as they join.")
+    fields = [("Role", role.mention, True), ("Set By", interaction.user.mention, True)]
+    if old_id and old_id != role.id:
+        fields.insert(0, ("Previous", f"<@&{old_id}>", True))
+    embed = info_embed(title="Unverified Role Set", description=description, fields=fields)
+    await interaction.response.send_message(embed=embed)
     await send_log(guild, embed)
 
 # ---------------------------------------------------------------------------
