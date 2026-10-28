@@ -694,9 +694,10 @@ async def moderate(interaction, member, action, past, reason,
 # ---------------------------------------------------------------------------
 @bot.event
 async def setup_hook():
-    # re-attach the colour dropdowns after a restart (the second ID covers panels from earlier versions)
     bot.add_view(ColourView())
     bot.add_view(ColourView(custom_id=LEGACY_COLOUR_SELECT_ID))
+    bot.add_view(TicketPanelView())     # new
+    bot.add_view(TicketControlView())   # new
     for synced in await bot.tree.sync():
         command_mentions[synced.name] = synced.mention
 
@@ -2375,6 +2376,499 @@ async def colour_role_updated(before, after):
     if after.id in colour_role_ids(after.guild.id) and (before.name != after.name or before.color != after.color):
         await refresh_colour_panel(after.guild)  # keep dropdown names and emojis current
 
+# ---------------------------------------------------------------------------
+# Tickets
+# Paste this whole block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+db.execute(
+    "CREATE TABLE IF NOT EXISTS ticket_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, category_id INTEGER, message_id INTEGER)"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS support_roles ("
+    "guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, PRIMARY KEY (guild_id, role_id))"
+)
+db.execute(
+    """
+    CREATE TABLE IF NOT EXISTS tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id INTEGER NOT NULL,
+        ticket_number INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        channel_id INTEGER UNIQUE,
+        claimed_by INTEGER,
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+)
+db.commit()
+
+# What members (and support staff) can do inside a ticket channel.
+TICKET_ACCESS = discord.PermissionOverwrite(
+    view_channel=True, send_messages=True, read_message_history=True,
+    attach_files=True, embed_links=True,
+)
+ticket_pending_names = set()  # channel names being created right now, so they aren't logged twice
+
+
+def get_ticket_settings(guild_id):
+    """(panel_channel_id, category_id, panel_message_id) or None."""
+    row = db.execute(
+        "SELECT channel_id, category_id, message_id FROM ticket_settings WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    return row if row and row[0] else None
+
+
+def set_ticket_settings(guild_id, channel_id, category_id, message_id):
+    db.execute(
+        "INSERT INTO ticket_settings (guild_id, channel_id, category_id, message_id) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
+        "category_id = excluded.category_id, message_id = excluded.message_id",
+        (guild_id, channel_id, category_id, message_id),
+    )
+    db.commit()
+
+
+def support_role_ids(guild_id):
+    rows = db.execute(
+        "SELECT role_id FROM support_roles WHERE guild_id = ? ORDER BY rowid", (guild_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def add_support_role(guild_id, role_id):
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO support_roles (guild_id, role_id) VALUES (?, ?)", (guild_id, role_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def remove_support_role(guild_id, role_id):
+    cursor = db.execute(
+        "DELETE FROM support_roles WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def is_support(member):
+    if member.guild_permissions.administrator:
+        return True
+    ids = set(support_role_ids(member.guild.id))
+    return any(role.id in ids for role in member.roles)
+
+
+def get_ticket(channel_id):
+    """(row_id, guild_id, ticket_number, user_id, claimed_by) for an OPEN ticket channel, else None."""
+    return db.execute(
+        "SELECT id, guild_id, ticket_number, user_id, claimed_by FROM tickets "
+        "WHERE channel_id = ? AND status = 'open'",
+        (channel_id,),
+    ).fetchone()
+
+
+def is_ticket_channel(channel_id):
+    return db.execute("SELECT 1 FROM tickets WHERE channel_id = ?", (channel_id,)).fetchone() is not None
+
+
+def ticket_transcript(messages, number):
+    if not messages:
+        return None
+    lines = []
+    for m in messages:
+        stamp = m.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        text = m.content or " ".join(filter(None, (t for e in m.embeds for t in (e.title, e.description))))
+        files = "".join(f" [attachment: {a.filename}]" for a in m.attachments)
+        lines.append(f"[{stamp} UTC] {m.author} ({m.author.id}): {text}{files}")
+    return discord.File(io.BytesIO("\n".join(lines).encode("utf-8")), filename=f"ticket-{number}.txt")
+
+
+async def sync_ticket_role_access(guild, role, grant):
+    """Give (or take away) a support role's access to tickets that are already open."""
+    rows = db.execute(
+        "SELECT channel_id FROM tickets WHERE guild_id = ? AND status = 'open' AND channel_id IS NOT NULL",
+        (guild.id,),
+    ).fetchall()
+    for (channel_id,) in rows:
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            continue
+        try:
+            await channel.set_permissions(
+                role, overwrite=TICKET_ACCESS if grant else None, reason="Support role changed"
+            )
+        except discord.HTTPException:
+            pass
+
+
+# --- Opening a ticket -------------------------------------------------------
+async def open_ticket(interaction):
+    guild, member = interaction.guild, interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        return
+    settings = get_ticket_settings(guild.id)
+    if settings is None:
+        await fail(interaction, "Tickets aren't set up in this server.")
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    async def reply(text):
+        await interaction.followup.send(embed=make_embed(text), ephemeral=True)
+
+    # one open ticket per member
+    for row_id, channel_id in db.execute(
+        "SELECT id, channel_id FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open'",
+        (guild.id, member.id),
+    ).fetchall():
+        if channel_id and guild.get_channel(channel_id):
+            await reply(f"You already have an open ticket: <#{channel_id}>")
+            return
+        db.execute("UPDATE tickets SET status = 'closed' WHERE id = ?", (row_id,))  # channel was deleted by hand
+        db.commit()
+
+    category = guild.get_channel(settings[1]) if settings[1] else None
+    if not isinstance(category, discord.CategoryChannel):
+        category = None
+
+    roles = [r for r in (guild.get_role(rid) for rid in support_role_ids(guild.id)) if r is not None]
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        member: TICKET_ACCESS,
+        guild.me: discord.PermissionOverwrite(
+            view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
+            manage_channels=True, manage_messages=True,
+        ),
+    }
+    for role in roles:
+        overwrites[role] = TICKET_ACCESS
+
+    number = db.execute(
+        "SELECT COALESCE(MAX(ticket_number), 0) + 1 FROM tickets WHERE guild_id = ?", (guild.id,)
+    ).fetchone()[0]
+    row_id = db.execute(
+        "INSERT INTO tickets (guild_id, ticket_number, user_id) VALUES (?, ?, ?)",
+        (guild.id, number, member.id),
+    ).lastrowid
+    db.commit()
+
+    name = f"ticket-{number}"
+    ticket_pending_names.add(name)
+    asyncio.get_running_loop().call_later(15, ticket_pending_names.discard, name)
+    channel = None
+    try:
+        channel = await guild.create_text_channel(
+            name,
+            category=category,
+            overwrites=overwrites,
+            topic=f"Ticket #{number} · opened by {member} ({member.id})",
+            reason=f"Ticket #{number} opened by {member} ({member.id})",
+        )
+        db.execute("UPDATE tickets SET channel_id = ? WHERE id = ?", (channel.id, row_id))
+        db.commit()
+
+        embed = info_embed(
+            title="Support Ticket",
+            description=f"Welcome {member.mention}! Please describe your issue in as much detail as you can. "
+                        "A member of our staff will be with you shortly.",
+            fields=[("Ticket", f"#{number}", True), ("Opened By", member.mention, True)],
+            thumbnail=member.display_avatar.url,
+        )
+        await channel.send(
+            content=" ".join([member.mention] + [r.mention for r in roles]),
+            embed=embed,
+            view=TicketControlView(),
+            allowed_mentions=discord.AllowedMentions(users=True, roles=True),
+        )
+    except discord.HTTPException:
+        db.execute("DELETE FROM tickets WHERE id = ?", (row_id,))
+        db.commit()
+        if channel is not None:
+            try:
+                await channel.delete(reason="Ticket setup failed")
+            except discord.HTTPException:
+                pass
+        await reply("I couldn't create your ticket. Ask an admin to check my permissions "
+                    "and that the ticket category isn't full.")
+        return
+
+    await reply(f"Your ticket has been created: {channel.mention}")
+    await send_log(guild, log_embed(
+        "Ticket Opened", user=member,
+        description=f"{member.mention} opened {channel.mention}",
+        fields=[("Ticket", f"#{number}", True)],
+    ))
+
+
+# --- Claiming a ticket ------------------------------------------------------
+async def claim_ticket(interaction):
+    guild, member = interaction.guild, interaction.user
+    ticket = get_ticket(interaction.channel_id)
+    if ticket is None:
+        await fail(interaction, "This isn't an active ticket.")
+        return
+    if not is_support(member):
+        await fail(interaction, "Only support staff can claim tickets.")
+        return
+    if ticket[4]:
+        await fail(interaction, f"This ticket has already been claimed by <@{ticket[4]}>.")
+        return
+
+    db.execute("UPDATE tickets SET claimed_by = ? WHERE id = ?", (member.id, ticket[0]))
+    db.commit()
+
+    await interaction.response.edit_message(view=TicketControlView(member.display_name))
+    await interaction.followup.send(embed=info_embed(
+        description=f"{member.mention} has claimed this ticket and will be helping you.",
+    ))
+    await send_log(guild, log_embed(
+        "Ticket Claimed", user=member,
+        description=f"{member.mention} claimed {interaction.channel.mention}",
+        fields=[("Ticket", f"#{ticket[2]}", True), ("Opened By", f"<@{ticket[3]}>", True)],
+    ))
+
+
+# --- Closing a ticket -------------------------------------------------------
+async def close_ticket(interaction, reason):
+    guild, member = interaction.guild, interaction.user
+    ticket = get_ticket(interaction.channel_id)
+    if ticket is None:
+        await fail(interaction, "This ticket is already closed.")
+        return
+    if not is_support(member):
+        await fail(interaction, "Only support staff can close tickets.")
+        return
+
+    row_id, _, number, opener_id, claimed_by = ticket
+    db.execute("UPDATE tickets SET status = 'closed' WHERE id = ?", (row_id,))
+    db.commit()
+
+    channel = interaction.channel
+    await interaction.response.send_message(embed=info_embed(
+        title="Ticket Closing",
+        description=f"Closed by {member.mention}.\n**Reason:** {reason}\n\n"
+                    "This channel will be deleted in 5 seconds.",
+    ))
+
+    try:
+        messages = [m async for m in channel.history(limit=2000, oldest_first=True)]
+    except discord.HTTPException:
+        messages = []
+
+    opener = guild.get_member(opener_id) or await resolve_user(opener_id)
+    if opener is not None:
+        await send_dm(opener, info_embed(
+            title=f"Your Ticket Was Closed | #{number}",
+            fields=[("Server", guild.name, True), ("Closed By", member.mention, True),
+                    ("Reason", reason, False)],
+        ))
+
+    await send_log(
+        guild,
+        log_embed(
+            "Ticket Closed", user=member,
+            description=f"{member.mention} closed ticket **#{number}**",
+            fields=[
+                ("Opened By", f"<@{opener_id}>", True),
+                ("Claimed By", f"<@{claimed_by}>" if claimed_by else "Nobody", True),
+                ("Reason", reason, False),
+            ],
+            footer=f"Closed by ID: {member.id} • Channel ID: {channel.id}",
+        ),
+        ticket_transcript(messages, number),
+    )
+
+    await asyncio.sleep(5)
+    try:
+        await channel.delete(reason=f"Ticket #{number} closed by {member} ({member.id}): {reason}"[:512])
+    except discord.HTTPException:
+        pass
+
+
+class TicketCloseModal(discord.ui.Modal, title="Close Ticket"):
+    reason = discord.ui.TextInput(
+        label="Reason",
+        style=discord.TextStyle.paragraph,
+        placeholder="Why is this ticket being closed?",
+        max_length=400,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await close_ticket(interaction, str(self.reason))
+
+
+# --- Buttons ----------------------------------------------------------------
+class TicketPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.primary, custom_id="ticket:open")
+    async def open_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await open_ticket(interaction)
+
+
+class TicketControlView(discord.ui.View):
+    def __init__(self, claimed_by_name=None):
+        super().__init__(timeout=None)
+        if claimed_by_name:
+            self.claim_button.disabled = True
+            self.claim_button.label = clip(f"Claimed by {claimed_by_name}", 80)
+
+    @discord.ui.button(label="Claim", style=discord.ButtonStyle.success, custom_id="ticket:claim")
+    async def claim_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await claim_ticket(interaction)
+
+    @discord.ui.button(label="Close", style=discord.ButtonStyle.danger, custom_id="ticket:close")
+    async def close_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if get_ticket(interaction.channel_id) is None:
+            await fail(interaction, "This isn't an active ticket.")
+            return
+        if not is_support(interaction.user):
+            await fail(interaction, "Only support staff can close tickets.")
+            return
+        await interaction.response.send_modal(TicketCloseModal())
+
+
+# --- Admin commands ---------------------------------------------------------
+def ticket_panel_embed():
+    return discord.Embed(
+        title="Support Ticket",
+        description="Need help? Click the button below to open a private ticket with our staff.",
+        color=COLOR,
+    )
+
+
+@bot.tree.command(name="ticketset", description="Set the channel and category for tickets")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(
+    channel="Where to post the Open Ticket button",
+    category="Category new ticket channels are created in (leave empty for none)",
+)
+async def ticketset(interaction: discord.Interaction, channel: discord.TextChannel,
+                    category: Optional[discord.CategoryChannel] = None):
+    me = interaction.guild.me
+    perms = channel.permissions_for(me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+    if category is not None:
+        cperms = category.permissions_for(me)
+        missing = [
+            name for name, ok in (
+                ("View Channel", cperms.view_channel),
+                ("Manage Channels", cperms.manage_channels),
+                ("Manage Permissions", cperms.manage_roles),
+            ) if not ok
+        ]
+        if missing:
+            await fail(interaction, f"I'm missing these permissions in **{category.name}**: {', '.join(missing)}.")
+            return
+    elif not me.guild_permissions.manage_channels:
+        await fail(interaction, "I need the **Manage Channels** permission to create ticket channels.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    old = get_ticket_settings(guild.id)
+    try:
+        message = await channel.send(embed=ticket_panel_embed(), view=TicketPanelView())
+    except discord.HTTPException:
+        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        return
+    set_ticket_settings(guild.id, channel.id, category.id if category else None, message.id)
+
+    if old and old[2] and old[2] != message.id:  # remove the old button message so there's only one
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            try:
+                await (await old_channel.fetch_message(old[2])).delete()
+            except discord.HTTPException:
+                pass
+
+    roles = support_role_ids(guild.id)
+    fields = [
+        ("Channel", channel.mention, True),
+        ("Category", category.name if category else "None", True),
+        ("Support Roles", role_list([guild.get_role(r) for r in roles if guild.get_role(r)]), False),
+        ("Set By", interaction.user.mention, False),
+    ]
+    description = f"The ticket button is now in {channel.mention}."
+    if not roles:
+        description += f"\nNo support roles yet. Use {mention_for('supportroleadd')} to add one."
+    embed = info_embed(title="Tickets Set", description=description, fields=fields)
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="supportroleadd", description="Let a role see and manage tickets")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The support role")
+async def supportroleadd(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be a support role.")
+        return
+    if not add_support_role(interaction.guild.id, role.id):
+        await fail(interaction, f"{role.mention} is already a support role.")
+        return
+
+    await interaction.response.defer()
+    await sync_ticket_role_access(interaction.guild, role, grant=True)
+    embed = info_embed(
+        title="Support Role Added",
+        description=f"{role.mention} can now see, claim and close tickets, and is pinged in new ones.",
+        fields=[("Role", role.mention, True), ("Added By", interaction.user.mention, True)],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="supportroleremove", description="Stop a role from seeing and managing tickets")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The support role to remove")
+async def supportroleremove(interaction: discord.Interaction, role: discord.Role):
+    if not remove_support_role(interaction.guild.id, role.id):
+        await fail(interaction, f"{role.mention} isn't a support role.")
+        return
+
+    await interaction.response.defer()
+    await sync_ticket_role_access(interaction.guild, role, grant=False)
+    embed = info_embed(
+        title="Support Role Removed",
+        description=f"{role.mention} is no longer a support role.",
+        fields=[("Role", role.mention, True), ("Removed By", interaction.user.mention, True)],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="supportrolelist", description="Show the roles that can manage tickets")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def supportrolelist(interaction: discord.Interaction):
+    ids = support_role_ids(interaction.guild.id)
+    description = "\n".join(
+        f"<@&{rid}>" if interaction.guild.get_role(rid) else "*(deleted role)*" for rid in ids
+    ) or "No support roles have been added yet."
+    await interaction.response.send_message(
+        embed=info_embed(title="Support Roles", description=description), ephemeral=True
+    )
 
 # ---------------------------------------------------------------------------
 # /setlogs (administrators only)
@@ -2641,7 +3135,7 @@ async def on_voice_state_update(member, before, after):
 @bot.event
 async def on_guild_channel_create(channel):
     guild = channel.guild
-    if not logging_on(guild):
+    if not logging_on(guild) or channel.name in ticket_pending_names:   # changed
         return
     entry = await audit_executor(guild, discord.AuditLogAction.channel_create, channel.id)
     fields = [("Name", channel.name, True), ("Type", channel_kind(channel), True)]
@@ -2658,7 +3152,7 @@ async def on_guild_channel_create(channel):
 @bot.event
 async def on_guild_channel_delete(channel):
     guild = channel.guild
-    if not logging_on(guild):
+    if not logging_on(guild) or is_ticket_channel(channel.id):          # changed
         return
     entry = await audit_executor(guild, discord.AuditLogAction.channel_delete, channel.id)
     fields = [("Name", channel.name, True), ("Type", channel_kind(channel), True)]
