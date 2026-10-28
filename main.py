@@ -699,6 +699,7 @@ async def setup_hook():
     bot.add_view(TicketPanelView())     # new
     bot.add_view(TicketControlView())   # new
     bot.add_view(HoneypotView())
+    bot.add_view(VerifyPanelView())
     for synced in await bot.tree.sync():
         command_mentions[synced.name] = synced.mention
 
@@ -3221,6 +3222,337 @@ async def honeypotremove(interaction: discord.Interaction):
         fields=[("Turned Off By", interaction.user.mention, True)],
     )
     await interaction.response.send_message(embed=embed)
+    await send_log(guild, embed)
+
+# ---------------------------------------------------------------------------
+# Verification: click Verify -> the bot DMs a captcha image -> solve it -> get the role
+# Paste this block into main.py, just above the "/setlogs" section.
+# Needs Pillow:  pip install Pillow  (and add "Pillow" to requirements.txt)
+# ---------------------------------------------------------------------------
+from PIL import Image, ImageDraw, ImageFont
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS verify_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER, role_id INTEGER)"
+)
+db.commit()
+
+CAPTCHA_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I, they look too alike
+CAPTCHA_LENGTH = 5
+CAPTCHA_ATTEMPTS = 3
+CAPTCHA_SECONDS = 300
+verify_sessions = {}  # user_id -> their newest verification session
+verify_cooldown = {}  # user_id -> when they last pressed Verify
+
+
+def captcha_font(size):
+    for name in ("DejaVuSans-Bold.ttf", "arialbd.ttf", "arial.ttf", "Arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:  # very old Pillow
+        return ImageFont.load_default()
+
+
+def make_captcha(code):
+    """Draw the code as a noisy, slightly rotated PNG. Returns a BytesIO."""
+    width, height = 320, 120
+    base = random.randint(25, 55)
+    image = Image.new("RGB", (width, height), (base, base, base + random.randint(0, 15)))
+    draw = ImageDraw.Draw(image)
+    font = captcha_font(60)
+
+    def noise_lines(count):
+        for _ in range(count):
+            colour = tuple(random.randint(90, 220) for _ in range(3))
+            draw.line(
+                [(random.randint(0, width), random.randint(0, height)),
+                 (random.randint(0, width), random.randint(0, height))],
+                fill=colour, width=random.randint(1, 3),
+            )
+
+    noise_lines(7)
+    x = 22
+    for char in code:
+        tile = Image.new("RGBA", (80, 100), (0, 0, 0, 0))
+        colour = tuple(random.randint(170, 255) for _ in range(3))
+        ImageDraw.Draw(tile).text((12, 8), char, font=font, fill=colour)
+        tile = tile.rotate(random.randint(-28, 28), resample=Image.BICUBIC)
+        image.paste(tile, (x, random.randint(2, 22)), tile)
+        x += 55
+    noise_lines(3)  # lines drawn over the text too
+    for _ in range(250):
+        draw.point((random.randint(0, width - 1), random.randint(0, height - 1)),
+                   fill=tuple(random.randint(80, 255) for _ in range(3)))
+
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    buffer.seek(0)
+    return buffer
+
+
+async def new_captcha(session):
+    """Give the session a fresh code and return the image as a discord.File."""
+    session["code"] = "".join(random.choice(CAPTCHA_CHARS) for _ in range(CAPTCHA_LENGTH))
+    session["expires"] = time.monotonic() + CAPTCHA_SECONDS
+    buffer = await asyncio.to_thread(make_captcha, session["code"])
+    return discord.File(buffer, filename="captcha.png")
+
+
+def verify_dm_embed(guild, session, note=None):
+    description = (
+        f"To get access to **{guild.name}**, solve the captcha below.\n\n"
+        "**1.** Look at the characters in the image.\n"
+        "**2.** Press **Enter Code**.\n"
+        "**3.** Type what you see (capital letters don't matter).\n\n"
+        f"You have **{CAPTCHA_SECONDS // 60} minutes** and **{session['attempts']} "
+        f"attempt{'s' if session['attempts'] != 1 else ''}** left."
+    )
+    if note:
+        description = f"**{note}**\n\n{description}"
+    embed = info_embed(title=f"Verification | {guild.name}", description=description)
+    embed.set_image(url="attachment://captcha.png")
+    return embed
+
+
+def session_valid(session):
+    return not session["done"] and time.monotonic() < session["expires"]
+
+
+async def session_expired(interaction):
+    await interaction.response.edit_message(
+        embed=make_embed("This verification has expired. Press the **Verify** button in the server to start again."),
+        attachments=[], view=None,
+    )
+
+
+async def submit_captcha(interaction, session, view, answer):
+    guild = bot.get_guild(session["guild_id"])
+    if guild is None or not session_valid(session):
+        await session_expired(interaction)
+        return
+
+    if answer.strip().upper().replace(" ", "") == session["code"]:
+        member = guild.get_member(session["user_id"])
+        row = db.execute("SELECT role_id FROM verify_settings WHERE guild_id = ?", (guild.id,)).fetchone()
+        role = guild.get_role(row[0]) if row else None
+        if member is None or role is None:
+            session["done"] = True
+            await interaction.response.edit_message(
+                embed=make_embed("I couldn't verify you. You may have left the server, or verification was changed."),
+                attachments=[], view=None,
+            )
+            return
+        try:
+            await member.add_roles(role, reason="Passed the verification captcha")
+        except discord.HTTPException:
+            await interaction.response.edit_message(
+                embed=make_embed("You solved it, but I couldn't give you the role. Please tell an admin."),
+                attachments=[], view=None,
+            )
+            return
+        session["done"] = True
+        await interaction.response.edit_message(
+            embed=info_embed(title="You're Verified!", description=f"You now have access to **{guild.name}**. Welcome!"),
+            attachments=[], view=None,
+        )
+        await send_log(guild, log_embed(
+            "Member Verified", user=member,
+            description=f"{member.mention} passed the captcha.",
+            fields=[("Role Added", role.mention, True)],
+        ))
+        return
+
+    session["attempts"] -= 1
+    if session["attempts"] <= 0:
+        session["done"] = True
+        await interaction.response.edit_message(
+            embed=make_embed("Too many incorrect attempts. Press the **Verify** button in the server to try again."),
+            attachments=[], view=None,
+        )
+        member = guild.get_member(session["user_id"])
+        if member is not None:
+            await send_log(guild, log_embed(
+                "Verification Failed", user=member,
+                description=f"{member.mention} used all their captcha attempts.",
+            ))
+        return
+
+    file = await new_captcha(session)  # a wrong answer gets a brand new image
+    await interaction.response.edit_message(
+        embed=verify_dm_embed(guild, session, "That wasn't right. Here's a new captcha."),
+        attachments=[file], view=view,
+    )
+
+
+class VerifyModal(discord.ui.Modal, title="Enter the code"):
+    answer = discord.ui.TextInput(
+        label="Captcha code", placeholder="Type the characters from the image",
+        min_length=1, max_length=12,
+    )
+
+    def __init__(self, session, view):
+        super().__init__()
+        self.session = session
+        self.view = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await submit_captcha(interaction, self.session, self.view, str(self.answer))
+
+
+class VerifyDMView(discord.ui.View):
+    """The buttons under the captcha DM. They stop working after a few minutes or a bot restart."""
+
+    def __init__(self, session):
+        super().__init__(timeout=CAPTCHA_SECONDS)
+        self.session = session
+
+    async def on_timeout(self):
+        self.session["done"] = True
+
+    @discord.ui.button(label="Enter Code", style=discord.ButtonStyle.primary)
+    async def enter_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not session_valid(self.session):
+            await session_expired(interaction)
+            return
+        await interaction.response.send_modal(VerifyModal(self.session, self))
+
+    @discord.ui.button(label="New Code", style=discord.ButtonStyle.secondary)
+    async def new_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = bot.get_guild(self.session["guild_id"])
+        if guild is None or not session_valid(self.session):
+            await session_expired(interaction)
+            return
+        file = await new_captcha(self.session)
+        await interaction.response.edit_message(
+            embed=verify_dm_embed(guild, self.session), attachments=[file], view=self,
+        )
+
+
+async def start_verification(interaction):
+    guild, member = interaction.guild, interaction.user
+    if guild is None or not isinstance(member, discord.Member):
+        return
+    row = db.execute("SELECT role_id FROM verify_settings WHERE guild_id = ?", (guild.id,)).fetchone()
+    role = guild.get_role(row[0]) if row else None
+    if role is None:
+        await fail(interaction, "Verification isn't set up properly. Please tell an admin.")
+        return
+    if role in member.roles:
+        await fail(interaction, "You're already verified.")
+        return
+    now = time.monotonic()
+    if now - verify_cooldown.get(member.id, -30) < 20:
+        await fail(interaction, "Please wait a few seconds before trying again.")
+        return
+    verify_cooldown[member.id] = now
+
+    await interaction.response.defer(ephemeral=True)
+    old = verify_sessions.get(member.id)
+    if old:
+        old["done"] = True  # an older captcha DM stops working
+    session = {"user_id": member.id, "guild_id": guild.id, "code": "", "expires": 0,
+               "attempts": CAPTCHA_ATTEMPTS, "done": False}
+    verify_sessions[member.id] = session
+
+    file = await new_captcha(session)
+    try:
+        await member.send(embed=verify_dm_embed(guild, session), file=file, view=VerifyDMView(session))
+    except discord.HTTPException:
+        session["done"] = True
+        await interaction.followup.send(embed=make_embed(
+            "I couldn't DM you. Turn on **Direct Messages** from server members "
+            "(Server name → Privacy Settings), then press Verify again."
+        ), ephemeral=True)
+        return
+    await interaction.followup.send(
+        embed=make_embed("I've sent you a DM with the next steps. Check your messages!"), ephemeral=True
+    )
+
+
+class VerifyPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Verify", style=discord.ButtonStyle.primary, custom_id="verify:start")
+    async def verify_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await start_verification(interaction)
+
+
+@bot.tree.command(name="verifyset", description="Set up the verification channel and role")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(
+    channel="Where to post the Verify button",
+    role="The role members get when they pass the captcha",
+)
+async def verifyset(interaction: discord.Interaction, channel: discord.TextChannel, role: discord.Role):
+    perms = channel.permissions_for(interaction.guild.me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+    error = await check_role_usable(interaction, role, "verified role")
+    if not error:
+        risky = risky_permissions(role)
+        if risky:
+            error = (f"{role.mention} has powerful permissions ({', '.join(risky[:4])}) and everyone who "
+                     "passes the captcha gets it. Use a normal member role.")
+    if error:
+        await fail(interaction, error)
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    old = db.execute(
+        "SELECT channel_id, message_id FROM verify_settings WHERE guild_id = ?", (guild.id,)
+    ).fetchone()
+    panel = discord.Embed(
+        title="Verification",
+        description="Welcome! Click the button below to verify yourself and get access to the server.",
+        color=COLOR,
+    )
+    try:
+        message = await channel.send(embed=panel, view=VerifyPanelView())
+    except discord.HTTPException:
+        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        return
+
+    db.execute(
+        "INSERT INTO verify_settings (guild_id, channel_id, message_id, role_id) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
+        "message_id = excluded.message_id, role_id = excluded.role_id",
+        (guild.id, channel.id, message.id, role.id),
+    )
+    db.commit()
+
+    if old and old[0] and old[1] and old[1] != message.id:  # remove the old panel
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            try:
+                await old_channel.get_partial_message(old[1]).delete()
+            except discord.HTTPException:
+                pass
+
+    embed = info_embed(
+        title="Verification Set",
+        description=f"The verify button is now in {channel.mention}. Members who pass the captcha get {role.mention}.\n\n"
+                    f"Tip: hide your other channels from @everyone and show them to {role.mention}, "
+                    "so new members only see the verification channel.",
+        fields=[("Channel", channel.mention, True), ("Role", role.mention, True),
+                ("Set By", interaction.user.mention, False)],
+    )
+    await interaction.followup.send(embed=embed)
     await send_log(guild, embed)
 
 # ---------------------------------------------------------------------------
