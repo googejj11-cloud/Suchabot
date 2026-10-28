@@ -3354,20 +3354,28 @@ async def submit_captcha(interaction, session, view, answer):
                 attachments=[], view=None,
             )
             return
+            
+        removed = None
+        unverified = guild.get_role(get_unverified_role_id(guild.id) or 0)
+        if unverified is not None and unverified in member.roles:
+            try:
+                await member.remove_roles(unverified, reason="Passed the verification captcha")
+                removed = unverified
+            except discord.HTTPException:
+                pass
+
         session["done"] = True
         await interaction.response.edit_message(
             embed=info_embed(title="You're Verified!", description=f"You now have access to **{guild.name}**. Welcome!"),
             attachments=[], view=None,
         )
+        fields = [("Role Added", role.mention, True)]
+        if removed:
+            fields.append(("Role Removed", removed.mention, True))
         await send_log(guild, log_embed(
-                       fields = [("Role Added", role.mention, True)]
-           if removed:
-               fields.append(("Role Removed", removed.mention, True))
-           await send_log(guild, log_embed(
-               "Member Verified", user=member,
-               description=f"{member.mention} passed the captcha.",
-               fields=fields,
-           ))
+            "Member Verified", user=member,
+            description=f"{member.mention} passed the captcha.",
+            fields=fields,
         ))
         return
 
