@@ -2413,6 +2413,26 @@ TICKET_ACCESS = discord.PermissionOverwrite(
 )
 ticket_pending_names = set()  # channel names being created right now, so they aren't logged twice
 
+TICKET_TYPES = [
+    ("Verification", "verification", "✅", "Get help with verifying"),
+    ("Report a Member", "report", "🚨", "Report someone who is breaking the rules"),
+    ("Request a Role", "role", "🎭", "Ask for a role"),
+    ("Appeal", "appeal", "⚖️", "Appeal a punishment"),
+    ("Contact Staff", "staff", "💬", "Talk to the staff team"),
+    ("Request Alliance", "alliance", "🤝", "Ask for an alliance with the server"),
+    ("Misc", "misc", "📌", "Anything that doesn't fit above"),
+]
+TICKET_LABELS = {value: (label, emoji) for label, value, emoji, _ in TICKET_TYPES}
+ 
+# remember each ticket's type (older tickets from before the dropdown just have none)
+if "ticket_type" not in [row[1] for row in db.execute("PRAGMA table_info(tickets)")]:
+    db.execute("ALTER TABLE tickets ADD COLUMN ticket_type TEXT")
+    db.commit()
+ 
+ 
+def ticket_type_name(row_id):
+    row = db.execute("SELECT ticket_type FROM tickets WHERE id = ?", (row_id,)).fetchone()
+    return TICKET_LABELS[row[0]][0] if row and row[0] in TICKET_LABELS else "General"
 
 def get_ticket_settings(guild_id):
     """(panel_channel_id, category_id, panel_message_id) or None."""
@@ -2507,7 +2527,7 @@ async def sync_ticket_role_access(guild, role, grant):
 
 
 # --- Opening a ticket -------------------------------------------------------
-async def open_ticket(interaction):
+async def open_ticket(interaction, ticket_type):
     guild, member = interaction.guild, interaction.user
     if guild is None or not isinstance(member, discord.Member):
         return
@@ -2515,12 +2535,20 @@ async def open_ticket(interaction):
     if settings is None:
         await fail(interaction, "Tickets aren't set up in this server.")
         return
-
+    if ticket_type not in TICKET_LABELS:
+        await fail(interaction, "That ticket type isn't available any more. Please pick again.")
+        return
+    type_label, type_emoji = TICKET_LABELS[ticket_type]
+ 
     await interaction.response.defer(ephemeral=True)
-
+    try:  # put the dropdown back to "Select a ticket type..." so it can be used again
+        await interaction.message.edit(view=TicketPanelView())
+    except discord.HTTPException:
+        pass
+ 
     async def reply(text):
         await interaction.followup.send(embed=make_embed(text), ephemeral=True)
-
+ 
     # one open ticket per member
     for row_id, channel_id in db.execute(
         "SELECT id, channel_id FROM tickets WHERE guild_id = ? AND user_id = ? AND status = 'open'",
@@ -2531,11 +2559,11 @@ async def open_ticket(interaction):
             return
         db.execute("UPDATE tickets SET status = 'closed' WHERE id = ?", (row_id,))  # channel was deleted by hand
         db.commit()
-
+ 
     category = guild.get_channel(settings[1]) if settings[1] else None
     if not isinstance(category, discord.CategoryChannel):
         category = None
-
+ 
     roles = [r for r in (guild.get_role(rid) for rid in support_role_ids(guild.id)) if r is not None]
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -2547,16 +2575,16 @@ async def open_ticket(interaction):
     }
     for role in roles:
         overwrites[role] = TICKET_ACCESS
-
+ 
     number = db.execute(
         "SELECT COALESCE(MAX(ticket_number), 0) + 1 FROM tickets WHERE guild_id = ?", (guild.id,)
     ).fetchone()[0]
     row_id = db.execute(
-        "INSERT INTO tickets (guild_id, ticket_number, user_id) VALUES (?, ?, ?)",
-        (guild.id, number, member.id),
+        "INSERT INTO tickets (guild_id, ticket_number, user_id, ticket_type) VALUES (?, ?, ?, ?)",
+        (guild.id, number, member.id, ticket_type),
     ).lastrowid
     db.commit()
-
+ 
     name = f"ticket-{number}"
     ticket_pending_names.add(name)
     asyncio.get_running_loop().call_later(15, ticket_pending_names.discard, name)
@@ -2566,17 +2594,21 @@ async def open_ticket(interaction):
             name,
             category=category,
             overwrites=overwrites,
-            topic=f"Ticket #{number} · opened by {member} ({member.id})",
-            reason=f"Ticket #{number} opened by {member} ({member.id})",
+            topic=f"{type_label} · Ticket #{number} · opened by {member} ({member.id})",
+            reason=f"Ticket #{number} ({type_label}) opened by {member} ({member.id})",
         )
         db.execute("UPDATE tickets SET channel_id = ? WHERE id = ?", (channel.id, row_id))
         db.commit()
-
+ 
         embed = info_embed(
             title="Support Ticket",
             description=f"Welcome {member.mention}! Please describe your issue in as much detail as you can. "
                         "A member of our staff will be with you shortly.",
-            fields=[("Ticket", f"#{number}", True), ("Opened By", member.mention, True)],
+            fields=[
+                ("Ticket", f"#{number}", True),
+                ("Type", f"{type_emoji} {type_label}", True),
+                ("Opened By", member.mention, True),
+            ],
             thumbnail=member.display_avatar.url,
         )
         await channel.send(
@@ -2596,12 +2628,12 @@ async def open_ticket(interaction):
         await reply("I couldn't create your ticket. Ask an admin to check my permissions "
                     "and that the ticket category isn't full.")
         return
-
+ 
     await reply(f"Your ticket has been created: {channel.mention}")
     await send_log(guild, log_embed(
         "Ticket Opened", user=member,
         description=f"{member.mention} opened {channel.mention}",
-        fields=[("Ticket", f"#{number}", True)],
+        fields=[("Ticket", f"#{number}", True), ("Type", f"{type_emoji} {type_label}", True)],
     ))
 
 
@@ -2675,6 +2707,7 @@ async def close_ticket(interaction, reason):
             description=f"{member.mention} closed ticket **#{number}**",
             fields=[
                 ("Opened By", f"<@{opener_id}>", True),
+                ("Type", ticket_type_name(row_id), True),
                 ("Claimed By", f"<@{claimed_by}>" if claimed_by else "Nobody", True),
                 ("Reason", reason, False),
             ],
@@ -2703,9 +2736,27 @@ class TicketCloseModal(discord.ui.Modal, title="Close Ticket"):
 
 
 # --- Buttons ----------------------------------------------------------------
+class TicketTypeSelect(discord.ui.Select):
+    def __init__(self):
+        super().__init__(
+            custom_id="ticket:type",  # fixed ID, so the dropdown keeps working after restarts
+            placeholder="Select a ticket type...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label=label, value=value, emoji=emoji, description=description)
+                for label, value, emoji, description in TICKET_TYPES
+            ],
+        )
+ 
+    async def callback(self, interaction: discord.Interaction):
+        await open_ticket(interaction, interaction.data["values"][0])
+ 
+ 
 class TicketPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        self.add_item(TicketTypeSelect())
 
     @discord.ui.button(label="Open Ticket", style=discord.ButtonStyle.primary, custom_id="ticket:open")
     async def open_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2738,7 +2789,7 @@ class TicketControlView(discord.ui.View):
 def ticket_panel_embed():
     return discord.Embed(
         title="Support Ticket",
-        description="Need help? Click the button below to open a private ticket with our staff.",
+description="Need help? Select a ticket type from the dropdown below to open a private ticket with our staff.",
         color=COLOR,
     )
 
