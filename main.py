@@ -2871,6 +2871,119 @@ async def supportrolelist(interaction: discord.Interaction):
     )
 
 # ---------------------------------------------------------------------------
+# /setrules: posts the contents of rules.md (next to main.py) as green embeds
+# Paste this block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+RULES_FILE = os.path.join(BASE_DIR, "rules.md")
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS rules_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_ids TEXT)"
+)
+db.commit()
+
+
+def load_rules_chunks(limit=4000):
+    """Read rules.md and split it into pieces that fit in one embed (max 4096 characters).
+    A line made only of ━━━ (or ---) always starts a new message. Otherwise the file is
+    only ever split between paragraphs, so a rule is never cut in half."""
+    with open(RULES_FILE, encoding="utf-8") as f:
+        text = f.read()
+
+    chunks = []
+    for section in re.split(r"^\s*(?:━+|─+|-{3,})\s*$", text, flags=re.MULTILINE):
+        current = ""
+        for paragraph in re.split(r"\n\s*\n", section.strip()):
+            paragraph = paragraph.strip()
+            if not paragraph:
+                continue
+            if current and len(current) + 2 + len(paragraph) > limit:
+                chunks.append(current)
+                current = paragraph
+            else:
+                current = f"{current}\n\n{paragraph}" if current else paragraph
+        if current:
+            chunks.append(current)
+    return chunks
+
+
+@bot.tree.command(name="setrules", description="Post the server rules in a channel")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="The channel to post the rules in")
+async def setrules(interaction: discord.Interaction, channel: discord.TextChannel):
+    perms = channel.permissions_for(interaction.guild.me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+
+    try:
+        chunks = load_rules_chunks()
+    except FileNotFoundError:
+        await fail(interaction, "I can't find **rules.md**. Create it in the same folder as main.py.")
+        return
+    if not chunks:
+        await fail(interaction, "**rules.md** is empty.")
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    old = db.execute(
+        "SELECT channel_id, message_ids FROM rules_settings WHERE guild_id = ?", (guild.id,)
+    ).fetchone()
+
+    sent = []
+    try:
+        for chunk in chunks:
+            sent.append(await channel.send(embed=make_embed(clip(chunk, 4096))))
+    except discord.HTTPException:
+        for message in sent:  # don't leave half the rules posted
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+        await fail(interaction, f"I couldn't post the rules in {channel.mention}.", after_defer=True)
+        return
+
+    db.execute(
+        "INSERT INTO rules_settings (guild_id, channel_id, message_ids) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
+        "message_ids = excluded.message_ids",
+        (guild.id, channel.id, ",".join(str(m.id) for m in sent)),
+    )
+    db.commit()
+
+    # replace the previously posted rules so there's only ever one copy
+    if old and old[1]:
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            for message_id in old[1].split(","):
+                try:
+                    await old_channel.get_partial_message(int(message_id)).delete()
+                except discord.HTTPException:
+                    pass
+
+    embed = info_embed(
+        title="Rules Posted",
+        description=f"The server rules are now in {channel.mention}.",
+        fields=[
+            ("Channel", channel.mention, True),
+            ("Messages", str(len(sent)), True),
+            ("Posted By", interaction.user.mention, False),
+        ],
+    )
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+# ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
