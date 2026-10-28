@@ -3354,7 +3354,7 @@ async def submit_captcha(interaction, session, view, answer):
                 attachments=[], view=None,
             )
             return
-            
+
         removed = None
         unverified = guild.get_role(get_unverified_role_id(guild.id) or 0)
         if unverified is not None and unverified in member.roles:
@@ -3747,6 +3747,425 @@ async def unverifiedrole(interaction: discord.Interaction, role: Optional[discor
     embed = info_embed(title="Unverified Role Set", description=description, fields=fields)
     await interaction.response.send_message(embed=embed)
     await send_log(guild, embed)
+
+    # ---------------------------------------------------------------------------
+# Events: scheduled events with live "in 15 minutes" timestamps and a ping at start time
+# Paste this block into main.py, just above the "/setlogs" section.
+# ---------------------------------------------------------------------------
+from discord.ext import tasks
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS event_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, ping_role_id INTEGER)"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS event_host_roles ("
+    "guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, PRIMARY KEY (guild_id, role_id))"
+)
+db.execute(
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        hosts TEXT NOT NULL,
+        prize TEXT NOT NULL,
+        start_ts INTEGER NOT NULL,
+        creator_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        message_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'scheduled'
+    )
+    """
+)
+db.commit()
+
+EVENT_COLUMNS = "id, guild_id, title, description, hosts, prize, start_ts, creator_id, channel_id, message_id, status"
+
+
+def event_dict(row):
+    return dict(zip(EVENT_COLUMNS.split(", "), row))
+
+
+def get_event(guild_id, event_id):
+    row = db.execute(
+        f"SELECT {EVENT_COLUMNS} FROM events WHERE guild_id = ? AND id = ?", (guild_id, event_id)
+    ).fetchone()
+    return event_dict(row) if row else None
+
+
+def get_event_settings(guild_id):
+    """(channel_id, ping_role_id), either can be None."""
+    row = db.execute(
+        "SELECT channel_id, ping_role_id FROM event_settings WHERE guild_id = ?", (guild_id,)
+    ).fetchone()
+    return row if row else (None, None)
+
+
+def set_event_setting(guild_id, column, value):
+    assert column in ("channel_id", "ping_role_id")
+    db.execute(
+        f"INSERT INTO event_settings (guild_id, {column}) VALUES (?, ?) "
+        f"ON CONFLICT(guild_id) DO UPDATE SET {column} = excluded.{column}",
+        (guild_id, value),
+    )
+    db.commit()
+
+
+def event_host_role_ids(guild_id):
+    rows = db.execute(
+        "SELECT role_id FROM event_host_roles WHERE guild_id = ? ORDER BY rowid", (guild_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def can_host_events(member):
+    if member.guild_permissions.administrator:
+        return True
+    ids = set(event_host_role_ids(member.guild.id))
+    return any(role.id in ids for role in member.roles)
+
+
+def parse_event_time(text):
+    """'45m', '2h', '1h30m', '1d' (from now) or a UTC date like '2026-11-01 18:00' or '01/11/2026 18:00'.
+    Returns a unix timestamp, or None if it can't be understood."""
+    text = text.strip().lower()
+    if re.fullmatch(r"(?:\d+\s*[smhdw]\s*)+", text):
+        seconds = sum(int(n) * UNITS[u] for n, u in re.findall(r"(\d+)\s*([smhdw])", text))
+        return int(time.time()) + seconds
+    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M"):
+        try:
+            return int(datetime.strptime(text, fmt).replace(tzinfo=timezone.utc).timestamp())
+        except ValueError:
+            continue
+    return None
+
+
+def event_embed(event, status="scheduled"):
+    stamp = event["start_ts"]
+    hosts = " ".join(f"<@{h}>" for h in event["hosts"].split(",") if h)
+    if status == "scheduled":
+        when = ("Starts", f"<t:{stamp}:R>\n<t:{stamp}:F>")  # <t:..:R> shows "in 15 minutes" and keeps updating
+    elif status == "started":
+        when = ("Started", f"<t:{stamp}:R>")
+    else:
+        when = ("Cancelled", "This event was cancelled.")
+    embed = discord.Embed(title=event["title"], description=event["description"], color=COLOR)
+    embed.add_field(name="Host(s)", value=hosts, inline=True)
+    embed.add_field(name="Prize", value=event["prize"], inline=True)
+    embed.add_field(name=when[0], value=when[1], inline=False)
+    embed.set_footer(text=f"Event ID: {event['id']} • Sent via {bot.user.name}")
+    return embed
+
+
+# --- Starting events ---------------------------------------------------------
+async def announce_event_start(event, late):
+    guild = bot.get_guild(event["guild_id"])
+    channel = guild.get_channel(event["channel_id"]) if guild else None
+    if channel is None:
+        return
+
+    if event["message_id"]:  # mark the original post as started
+        try:
+            await channel.get_partial_message(event["message_id"]).edit(embed=event_embed(event, "started"))
+        except discord.HTTPException:
+            pass
+    if late:  # the bot was offline when it was due, so don't ping long after the fact
+        return
+
+    mentions = []
+    ping_role_id = get_event_settings(guild.id)[1]
+    role = guild.get_role(ping_role_id) if ping_role_id else None
+    if role is not None:
+        mentions.append(role.mention)
+    mentions += [f"<@{h}>" for h in event["hosts"].split(",") if h]
+
+    link = f"https://discord.com/channels/{event['guild_id']}/{event['channel_id']}/{event['message_id']}"
+    embed = info_embed(
+        title=f"{event['title']} is starting now!",
+        description=f"[Jump to the event post]({link})",
+        fields=[
+            ("Host(s)", " ".join(f"<@{h}>" for h in event["hosts"].split(",") if h), True),
+            ("Prize", event["prize"], True),
+        ],
+    )
+    try:
+        await channel.send(
+            content=" ".join(mentions) or None,
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(roles=True, users=True),
+        )
+    except discord.HTTPException:
+        pass
+
+
+@tasks.loop(seconds=15)
+async def check_events():
+    now = int(time.time())
+    rows = db.execute(
+        f"SELECT {EVENT_COLUMNS} FROM events WHERE status = 'scheduled' AND start_ts <= ?", (now,)
+    ).fetchall()
+    for row in rows:
+        event = event_dict(row)
+        db.execute("UPDATE events SET status = 'started' WHERE id = ?", (event["id"],))
+        db.commit()
+        try:
+            await announce_event_start(event, late=now - event["start_ts"] > 600)
+        except Exception as error:  # one bad event must never stop the loop
+            print(f"Event start error: {error!r}")
+
+
+@check_events.before_loop
+async def before_check_events():
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def start_event_loop():
+    if not check_events.is_running():
+        check_events.start()
+
+
+# --- Commands: hosting -------------------------------------------------------
+@bot.tree.command(name="eventadd", description="Schedule an event")
+@app_commands.guild_only()
+@app_commands.describe(
+    title="The event's title",
+    description="What the event is about",
+    host="Who is hosting",
+    when="When it starts: 30m, 2h, 1d, 1h30m, or a UTC date like 2026-11-01 18:00",
+    prize="The prize (leave empty for No Prize)",
+    host2="A second host (optional)",
+    host3="A third host (optional)",
+)
+async def eventadd(interaction: discord.Interaction,
+                   title: app_commands.Range[str, 1, 100],
+                   description: app_commands.Range[str, 1, 1000],
+                   host: discord.Member,
+                   when: str,
+                   prize: Optional[app_commands.Range[str, 1, 200]] = None,
+                   host2: Optional[discord.Member] = None,
+                   host3: Optional[discord.Member] = None):
+    guild = interaction.guild
+    if not can_host_events(interaction.user):
+        await fail(interaction, "You need an event host role to schedule events.")
+        return
+
+    channel_id = get_event_settings(guild.id)[0]
+    channel = guild.get_channel(channel_id) if channel_id else None
+    if channel is None:
+        await fail(interaction, f"No event channel is set. An admin needs to use {mention_for('eventchanneladd')}.")
+        return
+
+    start_ts = parse_event_time(when)
+    if start_ts is None:
+        await fail(interaction, "I couldn't understand that time. Use `30m`, `2h`, `1d`, `1h30m`, "
+                                "or a UTC date like `2026-11-01 18:00`.")
+        return
+    now = int(time.time())
+    if start_ts < now + 30:
+        await fail(interaction, "That time is in the past. Pick a time at least a minute from now.")
+        return
+    if start_ts > now + 365 * 86400:
+        await fail(interaction, "Events can be scheduled at most a year ahead.")
+        return
+
+    hosts = []
+    for person in (host, host2, host3):
+        if person is not None and person.id not in [h.id for h in hosts]:
+            hosts.append(person)
+    if any(h.bot for h in hosts):
+        await fail(interaction, "Bots can't host events.")
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    event_id = db.execute(
+        "INSERT INTO events (guild_id, title, description, hosts, prize, start_ts, creator_id, channel_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (guild.id, title, description, ",".join(str(h.id) for h in hosts),
+         prize or "No Prize", start_ts, interaction.user.id, channel.id),
+    ).lastrowid
+    db.commit()
+    event = get_event(guild.id, event_id)
+
+    try:
+        message = await channel.send(embed=event_embed(event))
+    except discord.HTTPException:
+        db.execute("DELETE FROM events WHERE id = ?", (event_id,))
+        db.commit()
+        await fail(interaction, f"I couldn't post in {channel.mention}. Check my permissions there.")
+        return
+    db.execute("UPDATE events SET message_id = ? WHERE id = ?", (message.id, event_id))
+    db.commit()
+
+    await interaction.followup.send(
+        embed=make_embed(f"Your event has been posted in {channel.mention} ([jump to it]({message.jump_url})). "
+                         f"Event ID: **{event_id}**"),
+        ephemeral=True,
+    )
+    await send_log(guild, log_embed(
+        "Event Created", user=interaction.user,
+        description=f"{interaction.user.mention} scheduled **{title}**",
+        fields=[("Event ID", str(event_id), True), ("Starts", f"<t:{start_ts}:R>", True),
+                ("Host(s)", " ".join(h.mention for h in hosts), False)],
+    ))
+
+
+@bot.tree.command(name="eventcancel", description="Cancel a scheduled event")
+@app_commands.guild_only()
+@app_commands.describe(event_id="The event's ID (shown at the bottom of the event post)")
+async def eventcancel(interaction: discord.Interaction, event_id: app_commands.Range[int, 1, 1000000]):
+    guild = interaction.guild
+    event = get_event(guild.id, event_id)
+    if event is None or event["status"] != "scheduled":
+        await fail(interaction, f"There's no upcoming event with ID {event_id}.")
+        return
+    is_admin = interaction.user.guild_permissions.administrator
+    if not is_admin and interaction.user.id != event["creator_id"]:
+        await fail(interaction, "Only the person who scheduled the event, or an administrator, can cancel it.")
+        return
+
+    db.execute("UPDATE events SET status = 'cancelled' WHERE id = ?", (event_id,))
+    db.commit()
+    channel = guild.get_channel(event["channel_id"])
+    if channel is not None and event["message_id"]:
+        try:
+            await channel.get_partial_message(event["message_id"]).edit(embed=event_embed(event, "cancelled"))
+        except discord.HTTPException:
+            pass
+    embed = info_embed(
+        title="Event Cancelled",
+        description=f"**{event['title']}** was cancelled.",
+        fields=[("Event ID", str(event_id), True), ("Cancelled By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await send_log(guild, embed)
+
+
+# --- Commands: admin setup ---------------------------------------------------
+@bot.tree.command(name="eventhostadd", description="Let a role schedule events")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The role that can use /eventadd")
+async def eventhostadd(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be an event host role.")
+        return
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO event_host_roles (guild_id, role_id) VALUES (?, ?)",
+        (interaction.guild.id, role.id),
+    )
+    db.commit()
+    if cursor.rowcount == 0:
+        await fail(interaction, f"{role.mention} is already an event host role.")
+        return
+    embed = info_embed(
+        title="Event Host Role Added",
+        description=f"Members with {role.mention} can now schedule events with {mention_for('eventadd')}.",
+        fields=[("Role", role.mention, True), ("Added By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="eventhostremove", description="Stop a role from scheduling events")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The event host role to remove")
+async def eventhostremove(interaction: discord.Interaction, role: discord.Role):
+    cursor = db.execute(
+        "DELETE FROM event_host_roles WHERE guild_id = ? AND role_id = ?", (interaction.guild.id, role.id)
+    )
+    db.commit()
+    if cursor.rowcount == 0:
+        await fail(interaction, f"{role.mention} isn't an event host role.")
+        return
+    embed = info_embed(
+        title="Event Host Role Removed",
+        description=f"{role.mention} can no longer schedule events.",
+        fields=[("Role", role.mention, True), ("Removed By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="eventchanneladd", description="Set the channel where events are posted")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(channel="The channel for event posts and start pings")
+async def eventchanneladd(interaction: discord.Interaction, channel: discord.TextChannel):
+    perms = channel.permissions_for(interaction.guild.me)
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+    if missing:
+        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
+        return
+    old_id = get_event_settings(interaction.guild.id)[0]
+    set_event_setting(interaction.guild.id, "channel_id", channel.id)
+    fields = [("Channel", channel.mention, True), ("Set By", interaction.user.mention, True)]
+    if old_id and old_id != channel.id:
+        fields.insert(0, ("Previous", f"<#{old_id}>", True))
+    embed = info_embed(
+        title="Event Channel Set",
+        description=f"New events will be posted in {channel.mention}. Events that are already scheduled "
+                    "stay where they were posted.",
+        fields=fields,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="eventpingadd", description="Set the role that is pinged when an event starts")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(role="The role to ping when an event starts")
+async def eventpingadd(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "I won't ping @everyone for events. Pick a normal role.")
+        return
+    me = interaction.guild.me
+    set_event_setting(interaction.guild.id, "ping_role_id", role.id)
+    description = f"{role.mention} will be pinged when an event starts."
+    if not role.mentionable and not me.guild_permissions.mention_everyone:
+        description += ("\n\n**Warning:** this role isn't mentionable and I don't have the **Mention Everyone** "
+                        "permission, so the ping won't work. Turn on \"Allow anyone to @mention this role\" "
+                        "or give me that permission.")
+    embed = info_embed(
+        title="Event Ping Role Set",
+        description=description,
+        fields=[("Role", role.mention, True), ("Set By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="eventpingremove", description="Stop pinging a role when events start")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def eventpingremove(interaction: discord.Interaction):
+    old_id = get_event_settings(interaction.guild.id)[1]
+    if not old_id:
+        await fail(interaction, "No event ping role is set.")
+        return
+    set_event_setting(interaction.guild.id, "ping_role_id", None)
+    embed = info_embed(
+        title="Event Ping Role Removed",
+        description=f"<@&{old_id}> will no longer be pinged. Hosts are still pinged when their event starts.",
+        fields=[("Removed By", interaction.user.mention, True)],
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
 
 # ---------------------------------------------------------------------------
 # /setlogs (administrators only)
