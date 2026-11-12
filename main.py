@@ -59,10 +59,12 @@ db.execute(
 # Upgrade databases made by the older version of the bot.
 if "removed" not in [row[1] for row in db.execute("PRAGMA table_info(cases)")]:
     db.execute("ALTER TABLE cases ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
+if "points" not in [row[1] for row in db.execute("PRAGMA table_info(cases)")]:
+    db.execute("ALTER TABLE cases ADD COLUMN points INTEGER NOT NULL DEFAULT 0")
+    db.commit()
 db.execute(
     "CREATE TABLE IF NOT EXISTS settings (guild_id INTEGER PRIMARY KEY, log_channel_id INTEGER)"
 )
-db.commit()
 
 # guild_id -> log channel id (kept in memory so events don't hit the database)
 log_channels = {
@@ -379,19 +381,26 @@ def ranked_members(guild):
     return [(user_id, xp) for user_id, xp in rows if guild.get_member(user_id) is not None]
 
 
-def create_case(guild_id, user_id, moderator_id, action, reason):
-    """Insert a case and return (row_id, case_number)."""
+def create_case(guild_id, user_id, moderator_id, action, reason, points=0):
     number = db.execute(
         "SELECT COALESCE(MAX(case_number), 0) + 1 FROM cases WHERE guild_id = ?",
         (guild_id,),
     ).fetchone()[0]
     cursor = db.execute(
-        "INSERT INTO cases (guild_id, case_number, user_id, moderator_id, action, reason) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (guild_id, number, user_id, moderator_id, action, reason),
+        "INSERT INTO cases (guild_id, case_number, user_id, moderator_id, action, reason, points) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (guild_id, number, user_id, moderator_id, action, reason, points),
     )
     db.commit()
     return cursor.lastrowid, number
+
+
+def total_points(guild_id, user_id):
+    return db.execute(
+        "SELECT COALESCE(SUM(points), 0) FROM cases "
+        "WHERE guild_id = ? AND user_id = ? AND removed = 0",
+        (guild_id, user_id),
+    ).fetchone()[0]
 
 
 def delete_case(row_id):
@@ -401,7 +410,7 @@ def delete_case(row_id):
 
 def get_case(guild_id, case_number):
     return db.execute(
-        "SELECT id, case_number, user_id, moderator_id, action, reason, created_at, removed "
+        "SELECT id, case_number, user_id, moderator_id, action, reason, created_at, removed, points "
         "FROM cases WHERE guild_id = ? AND case_number = ?",
         (guild_id, case_number),
     ).fetchone()
@@ -523,26 +532,29 @@ TITLES = {
 
 
 def build_case_embed(guild, member, moderator, action, case, reason,
-                     duration=None, public=False, description=None):
-    """The embed used for both the DM (public=False) and the channel confirmation."""
+                     duration=None, public=False, description=None, points=0):
     embed = discord.Embed(
         title=f"{TITLES[action]} | Case #{case}",
         description=description,
         color=COLOR,
     )
-    if not public:
+    if public:
+        embed.add_field(name="Moderator", value=moderator.mention, inline=True)
+    else:
         embed.add_field(name="Server", value=guild.name, inline=True)
-    embed.add_field(name="Moderator", value=moderator.mention, inline=True)
     embed.add_field(name="Reason", value=reason, inline=False)
     if duration:
         embed.add_field(name="Duration", value=duration, inline=False)
+    if points:
+        embed.add_field(name="Points Added", value=str(points), inline=True)
+        embed.add_field(name="Total Points", value=str(total_points(guild.id, member.id)), inline=True)
     if action == "Warn":
         embed.add_field(
             name="Total Warnings",
             value=str(count_warnings(guild.id, member.id)),
             inline=False,
         )
-    embed.set_thumbnail(url=member.display_avatar.url)  # affected user's picture, top right
+    embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(text=f"Sent via {bot.user.name}")
     return embed
 
@@ -648,7 +660,7 @@ def transcript_file(messages):
 
 
 async def moderate(interaction, member, action, past, reason,
-                   perform=None, duration=None, bot_must_outrank=True):
+                   perform=None, duration=None, bot_must_outrank=True, points=0):
     """Shared flow: checks -> case -> DM -> action -> confirmation embed."""
     error = check_target(interaction, member, bot_must_outrank)
     if error:
@@ -657,11 +669,11 @@ async def moderate(interaction, member, action, past, reason,
 
     await interaction.response.defer()
     guild = interaction.guild
-    row_id, case = create_case(guild.id, member.id, interaction.user.id, action, reason)
+    row_id, case = create_case(guild.id, member.id, interaction.user.id, action, reason, points)
     audit_reason = f"[Case #{case}] {interaction.user} ({interaction.user.id}): {reason}"[:512]
 
     # DM first, because after a kick/ban we can no longer reach them.
-    dm_embed = build_case_embed(guild, member, interaction.user, action, case, reason, duration)
+    dm_embed = build_case_embed(guild, member, interaction.user, action, case, reason, duration, points=points)
     dm_sent = await send_dm(member, dm_embed)
 
     if perform:
@@ -683,7 +695,7 @@ async def moderate(interaction, member, action, past, reason,
 
     embed = build_case_embed(
         guild, member, interaction.user, action, case, reason,
-        duration, public=True, description=description,
+        duration, public=True, description=description, points=points,
     )
     await interaction.followup.send(embed=embed)
     await send_log(guild, embed)
@@ -890,10 +902,13 @@ async def help_command(interaction: discord.Interaction):
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.checks.has_permissions(moderate_members=True)
-@app_commands.describe(member="The member to warn", reason="Why they are being warned")
+@app_commands.describe(member="The member to warn", reason="Why they are being warned",
+                       points="Points to add to their record")
 async def warn(interaction: discord.Interaction, member: discord.Member,
-               reason: app_commands.Range[str, 1, 400]):
-    await moderate(interaction, member, "Warn", "warned", reason, bot_must_outrank=False)
+               reason: app_commands.Range[str, 1, 400],
+               points: app_commands.Range[int, 0, 100] = 0):
+    await moderate(interaction, member, "Warn", "warned", reason,
+                   bot_must_outrank=False, points=points)
 
 
 @bot.tree.command(name="timeout", description="Timeout a member")
@@ -904,9 +919,11 @@ async def warn(interaction: discord.Interaction, member: discord.Member,
     member="The member to timeout",
     duration="How long, e.g. 10m, 2h, 1d (max 28d)",
     reason="Why they are being timed out",
+    points="Points to add to their record",
 )
 async def timeout(interaction: discord.Interaction, member: discord.Member,
-                  duration: str, reason: app_commands.Range[str, 1, 400]):
+                  duration: str, reason: app_commands.Range[str, 1, 400],
+                  points: app_commands.Range[int, 0, 100] = 0):
     parsed = parse_duration(duration)
     if not parsed:
         await fail(interaction, "Invalid duration. Use something like `10m`, `2h` or `1d` (max `28d`).")
@@ -917,8 +934,7 @@ async def timeout(interaction: discord.Interaction, member: discord.Member,
         await member.timeout(delta, reason=audit_reason)
 
     await moderate(interaction, member, "Timeout", "timed out", reason,
-                   perform=perform, duration=label)
-
+                   perform=perform, duration=label, points=points)
 
 @bot.tree.command(name="untimeout", description="Remove a member's timeout")
 @app_commands.guild_only()
@@ -941,40 +957,46 @@ async def untimeout(interaction: discord.Interaction, member: discord.Member,
 @app_commands.guild_only()
 @app_commands.default_permissions(kick_members=True)
 @app_commands.checks.has_permissions(kick_members=True)
-@app_commands.describe(member="The member to kick", reason="Why they are being kicked")
+@app_commands.describe(member="The member to kick", reason="Why they are being kicked",
+                       points="Points to add to their record")
 async def kick(interaction: discord.Interaction, member: discord.Member,
-               reason: app_commands.Range[str, 1, 400]):
+               reason: app_commands.Range[str, 1, 400],
+               points: app_commands.Range[int, 0, 100] = 0):
     async def perform(audit_reason):
         await member.kick(reason=audit_reason)
 
-    await moderate(interaction, member, "Kick", "kicked", reason, perform=perform)
+    await moderate(interaction, member, "Kick", "kicked", reason, perform=perform, points=points)
 
 
 @bot.tree.command(name="ban", description="Ban a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(ban_members=True)
 @app_commands.checks.has_permissions(ban_members=True)
-@app_commands.describe(member="The member to ban", reason="Why they are being banned")
+@app_commands.describe(member="The member to ban", reason="Why they are being banned",
+                       points="Points to add to their record")
 async def ban(interaction: discord.Interaction, member: discord.Member,
-              reason: app_commands.Range[str, 1, 400]):
+              reason: app_commands.Range[str, 1, 400],
+              points: app_commands.Range[int, 0, 100] = 0):
     async def perform(audit_reason):
         await interaction.guild.ban(member, reason=audit_reason, delete_message_seconds=0)
 
-    await moderate(interaction, member, "Ban", "banned", reason, perform=perform)
+    await moderate(interaction, member, "Ban", "banned", reason, perform=perform, points=points)
 
 
 @bot.tree.command(name="softban", description="Ban then unban a member to delete their last 7 days of messages")
 @app_commands.guild_only()
 @app_commands.default_permissions(ban_members=True)
 @app_commands.checks.has_permissions(ban_members=True)
-@app_commands.describe(member="The member to softban", reason="Why they are being softbanned")
+@app_commands.describe(member="The member to softban", reason="Why they are being softbanned",
+                       points="Points to add to their record")
 async def softban(interaction: discord.Interaction, member: discord.Member,
-                  reason: app_commands.Range[str, 1, 400]):
+                  reason: app_commands.Range[str, 1, 400],
+                  points: app_commands.Range[int, 0, 100] = 0):
     async def perform(audit_reason):
         await interaction.guild.ban(member, reason=audit_reason, delete_message_seconds=7 * 86400)
         await interaction.guild.unban(member, reason=f"Softban: {audit_reason}"[:512])
 
-    await moderate(interaction, member, "Softban", "softbanned", reason, perform=perform)
+    await moderate(interaction, member, "Softban", "softbanned", reason, perform=perform, points=points)
 
 
 async def banned_autocomplete(interaction: discord.Interaction, current: str):
@@ -1085,13 +1107,14 @@ async def case_lookup(interaction: discord.Interaction, number: app_commands.Ran
         await fail(interaction, f"I couldn't find case #{number}.")
         return
 
-    _, num, user_id, mod_id, action, reason, created_at, removed = row
+    _, num, user_id, mod_id, action, reason, created_at, removed, points = row
     target = await resolve_user(user_id)
 
     fields = [
         ("Action", action, True),
         ("User", f"<@{user_id}>", True),
         ("Moderator", f"<@{mod_id}>", True),
+        ("Points", str(points), True),
         ("Date", f"<t:{unix(created_at)}:F>", False),
         ("Reason", reason, False),
     ]
@@ -1106,6 +1129,77 @@ async def case_lookup(interaction: discord.Interaction, number: app_commands.Ran
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+def history_pages(rows, limit=3800):
+    pages, current = [], ""
+    for number, action, reason, created, removed, mod_id, points in rows:
+        entry = (
+            f"**Case #{number}** · {action}{' (removed)' if removed else ''} · <t:{unix(created)}:R>\n"
+            f"Moderator: <@{mod_id}> · Points: **{points}**\n"
+            f"{reason}"
+        )
+        if current and len(current) + 2 + len(entry) > limit:
+            pages.append(current)
+            current = entry
+        else:
+            current = f"{current}\n\n{entry}" if current else entry
+    if current:
+        pages.append(current)
+    return pages
+
+
+class HistoryView(discord.ui.View):
+    def __init__(self, owner_id, user, pages, total, points):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.user = user
+        self.pages = pages
+        self.total = total
+        self.points = points
+        self.page = 0
+        self.message_interaction = None
+        self.refresh_buttons()
+
+    def refresh_buttons(self):
+        self.previous_button.disabled = self.page == 0
+        self.next_button.disabled = self.page >= len(self.pages) - 1
+
+    def build_embed(self):
+        embed = info_embed(
+            title=f"History for {self.user.display_name} ({self.total})",
+            description=f"**Points:** {self.points}\n\n{self.pages[self.page]}",
+            thumbnail=self.user.display_avatar.url,
+        )
+        embed.set_footer(text=f"Page {self.page + 1} of {len(self.pages)} · Sent via {bot.user.name}")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await fail(interaction, "Only the person who ran this command can use these buttons.")
+            return False
+        return True
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        if self.message_interaction is not None:
+            try:
+                await self.message_interaction.edit_original_response(view=self)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page -= 1
+        self.refresh_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.primary)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page += 1
+        self.refresh_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+
 @bot.tree.command(name="history", description="View every moderation case for a user")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
@@ -1113,29 +1207,26 @@ async def case_lookup(interaction: discord.Interaction, number: app_commands.Ran
 @app_commands.describe(user="The user to look up")
 async def history_cmd(interaction: discord.Interaction, user: discord.User):
     rows = db.execute(
-        "SELECT case_number, action, reason, created_at, removed FROM cases "
+        "SELECT case_number, action, reason, created_at, removed, moderator_id, points FROM cases "
         "WHERE guild_id = ? AND user_id = ? ORDER BY case_number DESC",
         (interaction.guild.id, user.id),
     ).fetchall()
 
     if not rows:
-        description = f"{user.mention} has no moderation history."
-    else:
-        shown = rows[:10]
-        description = "\n\n".join(
-            f"**Case #{n}** · {action}{' (removed)' if removed else ''} · <t:{unix(created)}:R>\n"
-            f"{clip(reason, 80)}"
-            for n, action, reason, created, removed in shown
+        embed = info_embed(
+            title=f"History for {user.display_name} (0)",
+            description=f"**Points:** 0\n\n{user.mention} has no moderation history.",
+            thumbnail=user.display_avatar.url,
         )
-        if len(rows) > len(shown):
-            description += f"\n\n*...and {len(rows) - len(shown)} older cases. Use /case to view one.*"
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
 
-    embed = info_embed(
-        title=f"History for {user.display_name} ({len(rows)})",
-        description=description,
-        thumbnail=user.display_avatar.url,
+    view = HistoryView(
+        interaction.user.id, user, history_pages(rows), len(rows),
+        total_points(interaction.guild.id, user.id),
     )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    view.message_interaction = interaction
+    await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
 
 @bot.tree.command(name="delwarn", description="Remove warnings from a user")
@@ -2917,119 +3008,6 @@ async def supportrolelist(interaction: discord.Interaction):
     await interaction.response.send_message(
         embed=info_embed(title="Support Roles", description=description), ephemeral=True
     )
-
-# ---------------------------------------------------------------------------
-# /setrules: posts the contents of rules.md (next to main.py) as green embeds
-# Paste this block into main.py, just above the "/setlogs" section.
-# ---------------------------------------------------------------------------
-RULES_FILE = os.path.join(BASE_DIR, "rules.md")
-
-db.execute(
-    "CREATE TABLE IF NOT EXISTS rules_settings ("
-    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_ids TEXT)"
-)
-db.commit()
-
-
-def load_rules_chunks(limit=4000):
-    """Read rules.md and split it into pieces that fit in one embed (max 4096 characters).
-    A line made only of ━━━ (or ---) always starts a new message. Otherwise the file is
-    only ever split between paragraphs, so a rule is never cut in half."""
-    with open(RULES_FILE, encoding="utf-8") as f:
-        text = f.read()
-
-    chunks = []
-    for section in re.split(r"^\s*(?:━+|─+|-{3,})\s*$", text, flags=re.MULTILINE):
-        current = ""
-        for paragraph in re.split(r"\n\s*\n", section.strip()):
-            paragraph = paragraph.strip()
-            if not paragraph:
-                continue
-            if current and len(current) + 2 + len(paragraph) > limit:
-                chunks.append(current)
-                current = paragraph
-            else:
-                current = f"{current}\n\n{paragraph}" if current else paragraph
-        if current:
-            chunks.append(current)
-    return chunks
-
-
-@bot.tree.command(name="setrules", description="Post the server rules in a channel")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.describe(channel="The channel to post the rules in")
-async def setrules(interaction: discord.Interaction, channel: discord.TextChannel):
-    perms = channel.permissions_for(interaction.guild.me)
-    missing = [
-        name for name, ok in (
-            ("View Channel", perms.view_channel),
-            ("Send Messages", perms.send_messages),
-            ("Embed Links", perms.embed_links),
-        ) if not ok
-    ]
-    if missing:
-        await fail(interaction, f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}.")
-        return
-
-    try:
-        chunks = load_rules_chunks()
-    except FileNotFoundError:
-        await fail(interaction, "I can't find **rules.md**. Create it in the same folder as main.py.")
-        return
-    if not chunks:
-        await fail(interaction, "**rules.md** is empty.")
-        return
-
-    await interaction.response.defer()
-    guild = interaction.guild
-    old = db.execute(
-        "SELECT channel_id, message_ids FROM rules_settings WHERE guild_id = ?", (guild.id,)
-    ).fetchone()
-
-    sent = []
-    try:
-        for chunk in chunks:
-            sent.append(await channel.send(embed=make_embed(clip(chunk, 4096))))
-    except discord.HTTPException:
-        for message in sent:  # don't leave half the rules posted
-            try:
-                await message.delete()
-            except discord.HTTPException:
-                pass
-        await fail(interaction, f"I couldn't post the rules in {channel.mention}.", after_defer=True)
-        return
-
-    db.execute(
-        "INSERT INTO rules_settings (guild_id, channel_id, message_ids) VALUES (?, ?, ?) "
-        "ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id, "
-        "message_ids = excluded.message_ids",
-        (guild.id, channel.id, ",".join(str(m.id) for m in sent)),
-    )
-    db.commit()
-
-    # replace the previously posted rules so there's only ever one copy
-    if old and old[1]:
-        old_channel = guild.get_channel(old[0])
-        if old_channel is not None:
-            for message_id in old[1].split(","):
-                try:
-                    await old_channel.get_partial_message(int(message_id)).delete()
-                except discord.HTTPException:
-                    pass
-
-    embed = info_embed(
-        title="Rules Posted",
-        description=f"The server rules are now in {channel.mention}.",
-        fields=[
-            ("Channel", channel.mention, True),
-            ("Messages", str(len(sent)), True),
-            ("Posted By", interaction.user.mention, False),
-        ],
-    )
-    await interaction.followup.send(embed=embed)
-    await send_log(guild, embed)
 
 # ---------------------------------------------------------------------------
 # Honeypot: anyone who sends a message in the honeypot channel is kicked
