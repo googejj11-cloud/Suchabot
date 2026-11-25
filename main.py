@@ -1429,9 +1429,9 @@ def promote_list_embed(guild):
 
 
 class PromoteAddSelect(discord.ui.UserSelect):
-    def __init__(self, parent):
+    def __init__(self, panel):
         super().__init__(placeholder="Select users to allow...", min_values=1, max_values=10)
-        self.parent = parent
+        self.panel = panel
 
     async def callback(self, interaction: discord.Interaction):
         guild = interaction.guild
@@ -1443,7 +1443,7 @@ class PromoteAddSelect(discord.ui.UserSelect):
         elif skipped:
             text += " They're bots or already on the list."
         await interaction.response.edit_message(embed=make_embed(text), view=None)
-        await self.parent.refresh()
+        await self.panel.refresh()
         if added:
             await send_log(guild, info_embed(
                 title="Promote Access Added",
@@ -1453,7 +1453,7 @@ class PromoteAddSelect(discord.ui.UserSelect):
 
 
 class PromoteRemoveSelect(discord.ui.Select):
-    def __init__(self, parent, guild):
+    def __init__(self, panel, guild):
         options = []
         for uid in promote_user_ids(guild.id)[:25]:
             member = guild.get_member(uid)
@@ -1462,14 +1462,14 @@ class PromoteRemoveSelect(discord.ui.Select):
             ))
         super().__init__(placeholder="Select users to remove...", min_values=1,
                          max_values=len(options), options=options)
-        self.parent = parent
+        self.panel = panel
 
     async def callback(self, interaction: discord.Interaction):
         guild = interaction.guild
         removed = [int(v) for v in self.values if remove_promote_user(guild.id, int(v))]
         text = f"Removed {' '.join(f'<@{uid}>' for uid in removed)}." if removed else "Nobody was removed."
         await interaction.response.edit_message(embed=make_embed(text), view=None)
-        await self.parent.refresh()
+        await self.panel.refresh()
         if removed:
             await send_log(guild, info_embed(
                 title="Promote Access Removed",
