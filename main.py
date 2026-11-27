@@ -4604,6 +4604,150 @@ async def eventpingremove(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
 
+SNOW_EMOJI = "<:TICE:1575961199009472703>"
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS snow ("
+    "guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, balance INTEGER NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (guild_id, user_id))"
+)
+db.commit()
+
+
+def get_snow(guild_id, user_id):
+    row = db.execute(
+        "SELECT balance FROM snow WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def change_snow(guild_id, user_id, delta):
+    old = get_snow(guild_id, user_id)
+    new = max(0, old + delta)
+    db.execute(
+        "INSERT INTO snow (guild_id, user_id, balance) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance",
+        (guild_id, user_id, new),
+    )
+    db.commit()
+    return old, new
+
+
+def ranked_snow(guild):
+    rows = db.execute(
+        "SELECT user_id, balance FROM snow WHERE guild_id = ? AND balance > 0 "
+        "ORDER BY balance DESC, user_id ASC",
+        (guild.id,),
+    ).fetchall()
+    return [(uid, bal) for uid, bal in rows if guild.get_member(uid) is not None]
+
+
+@bot.tree.command(name="snowbalance", description="Check your Snow balance, or another member's")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to check (leave empty for yourself)")
+async def snowbalance(interaction: discord.Interaction, user: Optional[discord.Member] = None):
+    member = user or interaction.user
+    balance = get_snow(interaction.guild.id, member.id)
+    board = ranked_snow(interaction.guild)
+    position = next((i for i, (uid, _) in enumerate(board, 1) if uid == member.id), None)
+    embed = info_embed(
+        title=f"Snow Balance | {member.display_name}",
+        description=f"{SNOW_EMOJI} **{balance:,}**",
+        fields=[("Rank", f"#{position} of {len(board)}" if position else "Unranked", True)],
+        thumbnail=member.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="snowleaderboard", description="Show the members with the most Snow")
+@app_commands.guild_only()
+@app_commands.describe(page="Which page to show")
+async def snowleaderboard(interaction: discord.Interaction, page: app_commands.Range[int, 1, 1000] = 1):
+    guild = interaction.guild
+    board = ranked_snow(guild)
+    if not board:
+        await interaction.response.send_message(
+            embed=info_embed(title=f"Snow Leaderboard | {guild.name}",
+                             description="Nobody has any Snow yet.")
+        )
+        return
+
+    pages = -(-len(board) // 10)
+    page = min(page, pages)
+    start = (page - 1) * 10
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(place, f'**{place}.**')} <@{uid}> · {SNOW_EMOJI} {bal:,}"
+        for place, (uid, bal) in enumerate(board[start:start + 10], start + 1)
+    ]
+    embed = info_embed(
+        title=f"Snow Leaderboard | {guild.name}",
+        description="\n".join(lines),
+        thumbnail=guild.icon.url if guild.icon else None,
+    )
+    embed.set_footer(text=f"Page {page} of {pages} · Sent via {bot.user.name}")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="snowadd", description="Give Snow to a member")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(user="The member to give Snow to", amount="How much Snow to give",
+                       reason="Why they are being given Snow")
+async def snowadd(interaction: discord.Interaction, user: discord.Member,
+                  amount: app_commands.Range[int, 1, 1000000000],
+                  reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    if user.bot:
+        await fail(interaction, "Bots can't hold Snow.")
+        return
+
+    old, new = change_snow(interaction.guild.id, user.id, amount)
+    embed = info_embed(
+        title="Snow Added",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Amount", f"{SNOW_EMOJI} {amount:,}", True),
+            ("New Balance", f"{SNOW_EMOJI} {new:,}", True),
+            ("Reason", reason, False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+@bot.tree.command(name="snowremove", description="Take Snow from a member")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(user="The member to take Snow from", amount="How much Snow to take",
+                       reason="Why the Snow is being taken")
+async def snowremove(interaction: discord.Interaction, user: discord.Member,
+                     amount: app_commands.Range[int, 1, 1000000000],
+                     reason: app_commands.Range[str, 1, 400] = "No reason provided"):
+    current = get_snow(interaction.guild.id, user.id)
+    if current <= 0:
+        await fail(interaction, f"{user.mention} has no Snow to remove.")
+        return
+
+    taken = min(amount, current)
+    old, new = change_snow(interaction.guild.id, user.id, -taken)
+    embed = info_embed(
+        title="Snow Removed",
+        fields=[
+            ("User", user.mention, True),
+            ("Moderator", interaction.user.mention, True),
+            ("Amount", f"{SNOW_EMOJI} {taken:,}", True),
+            ("New Balance", f"{SNOW_EMOJI} {new:,}", True),
+            ("Reason", reason, False),
+        ],
+        thumbnail=user.display_avatar.url,
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
 # ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
