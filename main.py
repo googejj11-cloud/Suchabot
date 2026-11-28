@@ -2905,6 +2905,84 @@ def get_ticket(channel_id):
         (channel_id,),
     ).fetchone()
 
+@bot.tree.command(name="ticketadd", description="Add a user to this ticket")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to add to this ticket")
+async def ticketadd(interaction: discord.Interaction, user: discord.Member):
+    if get_ticket(interaction.channel_id) is None:
+        await fail(interaction, "This command can only be used inside an open ticket.")
+        return
+    if not is_support(interaction.user):
+        await fail(interaction, "Only support staff can add people to tickets.")
+        return
+    if user.bot:
+        await fail(interaction, "You can't add bots to tickets.")
+        return
+
+    channel = interaction.channel
+    if user in channel.overwrites:
+        await fail(interaction, f"{user.mention} is already in this ticket.")
+        return
+
+    try:
+        await channel.set_permissions(
+            user, overwrite=TICKET_ACCESS,
+            reason=f"Added to ticket by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't add that user. Check that I have Manage Channels and Manage Permissions here.")
+        return
+
+    embed = info_embed(
+        description=f"{user.mention} has been added to this ticket by {interaction.user.mention}.",
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, log_embed(
+        "Ticket User Added", user=interaction.user,
+        description=f"{interaction.user.mention} added {user.mention} to {channel.mention}",
+    ))
+
+
+@bot.tree.command(name="ticketremove", description="Remove a user from this ticket")
+@app_commands.guild_only()
+@app_commands.describe(user="The member to remove from this ticket")
+async def ticketremove(interaction: discord.Interaction, user: discord.Member):
+    ticket = get_ticket(interaction.channel_id)
+    if ticket is None:
+        await fail(interaction, "This command can only be used inside an open ticket.")
+        return
+    if not is_support(interaction.user):
+        await fail(interaction, "Only support staff can remove people from tickets.")
+        return
+    if user.id == ticket[3]:
+        await fail(interaction, "You can't remove the person who opened the ticket. Close the ticket instead.")
+        return
+    if is_support(user):
+        await fail(interaction, "You can't remove support staff from a ticket.")
+        return
+
+    channel = interaction.channel
+    if user not in channel.overwrites:
+        await fail(interaction, f"{user.mention} isn't added to this ticket.")
+        return
+
+    try:
+        await channel.set_permissions(
+            user, overwrite=None,
+            reason=f"Removed from ticket by {interaction.user} ({interaction.user.id})",
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't remove that user. Check that I have Manage Channels and Manage Permissions here.")
+        return
+
+    embed = info_embed(
+        description=f"{user.mention} has been removed from this ticket by {interaction.user.mention}.",
+    )
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, log_embed(
+        "Ticket User Removed", user=interaction.user,
+        description=f"{interaction.user.mention} removed {user.mention} from {channel.mention}",
+    ))
 
 def is_ticket_channel(channel_id):
     return db.execute("SELECT 1 FROM tickets WHERE channel_id = ?", (channel_id,)).fetchone() is not None
