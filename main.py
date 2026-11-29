@@ -618,16 +618,16 @@ def log_embed(title, user=None, description=None, fields=(), thumbnail=None, foo
     return embed
 
 
-async def send_log(guild, embed, file=None):
-    """Post an embed to the server's log channel (does nothing if logging isn't set up)."""
+async def send_log(guild, embed, file=None, files=None):
     channel_id = log_channels.get(guild.id)
     channel = guild.get_channel(channel_id) if channel_id else None
     if channel is None:
         return
+    all_files = ([file] if file else []) + list(files or [])
     try:
-        await channel.send(embed=embed, file=file)
+        await channel.send(embed=embed, files=all_files or None)
     except discord.Forbidden:
-        if file is not None:  # probably missing Attach Files, so send the embed alone
+        if all_files:
             try:
                 await channel.send(embed=embed)
             except discord.HTTPException:
@@ -5089,8 +5089,26 @@ async def on_message_delete(message):
     if not logging_on(message.guild) or message.author.bot or message.channel.id in purging:
         return
     fields = []
-    if message.attachments:
-        fields.append(("Attachments", "\n".join(a.filename for a in message.attachments), False))
+    files = []
+    others = []
+    image_name = None
+    for attachment in message.attachments:
+        is_image = (attachment.content_type or "").startswith("image/")
+        if is_image and attachment.size <= 8_000_000 and len(files) < 9:
+            try:
+                data = await attachment.read()
+            except discord.HTTPException:
+                others.append(attachment.filename)
+                continue
+            extension = os.path.splitext(attachment.filename)[1] or ".png"
+            name = f"deleted-{attachment.id}{extension}"
+            files.append(discord.File(io.BytesIO(data), filename=name))
+            if image_name is None:
+                image_name = name
+        else:
+            others.append(attachment.filename)
+    if others:
+        fields.append(("Attachments", "\n".join(others), False))
     embed = log_embed(
         "Message Deleted",
         user=message.author,
@@ -5099,7 +5117,9 @@ async def on_message_delete(message):
         fields=fields,
         footer=f"User ID: {message.author.id} • Message ID: {message.id}",
     )
-    await send_log(message.guild, embed)
+    if image_name:
+        embed.set_image(url=f"attachment://{image_name}")
+    await send_log(message.guild, embed, files=files)
 
 
 @bot.event
