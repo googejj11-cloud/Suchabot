@@ -4892,7 +4892,7 @@ async def eventpingremove(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed)
     await send_log(interaction.guild, embed)
 
-SNOW_EMOJI = "<:TICE:1575961199009472703>"
+SNOW_EMOJI = "<:Cryon:1577339302386343976>"
 
 db.execute(
     "CREATE TABLE IF NOT EXISTS snow ("
