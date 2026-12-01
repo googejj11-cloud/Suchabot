@@ -2835,6 +2835,7 @@ TICKET_TYPES = [
     ("Appeal", "appeal", "⚖️", "Appeal a punishment"),
     ("Contact Staff", "staff", "💬", "Talk to the staff team"),
     ("Request Alliance", "alliance", "🤝", "Ask for an alliance with the server"),
+    ("Cryons", "cryons", "❄️", "Request to gain or cash out Cryons"),
     ("Misc", "misc", "📌", "Anything that doesn't fit above"),
 ]
 TICKET_LABELS = {value: (label, emoji) for label, value, emoji, _ in TICKET_TYPES}
