@@ -2649,8 +2649,12 @@ def panel_status(status):
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @has_perms(administrator=True)
-@app_commands.describe(channel="Where to post the colour role dropdown")
-async def colourset(interaction: discord.Interaction, channel: discord.TextChannel):
+@app_commands.describe(
+    channel="Where to post the colour role dropdown",
+    banner="Optional image to display above the colour embed",
+)
+async def colourset(interaction: discord.Interaction, channel: discord.TextChannel,
+                    banner: Optional[discord.Attachment] = None):
     me = interaction.guild.me
     perms = channel.permissions_for(me)
     missing = [
@@ -2671,13 +2675,21 @@ async def colourset(interaction: discord.Interaction, channel: discord.TextChann
     guild = interaction.guild
     old = get_colour_panel(guild.id)
     embed, view = colour_panel_contents(guild)
-    kwargs = {"embed": embed}
-    if view is not None:
-        kwargs["view"] = view
+
     try:
-        message = await channel.send(**kwargs)
-    except discord.HTTPException:
-        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        message = await send_panel(
+            channel,
+            embed,
+            view=view,
+            banner=banner,
+        )
+    except (discord.HTTPException, ValueError):
+        await fail(
+            interaction,
+            f"I couldn't post the panel in {channel.mention}. "
+            "Check that the banner is an image and I have permission to attach files.",
+            after_defer=True,
+        )
         return
     set_colour_panel(guild.id, channel.id, message.id)
 
@@ -2686,7 +2698,7 @@ async def colourset(interaction: discord.Interaction, channel: discord.TextChann
         if old_channel is not None:
             try:
                 await (await old_channel.fetch_message(old[1])).delete()
-            except discord.HTTPException:
+            except (discord.HTTPException, ValueError):
                 pass
 
     count = len(colour_role_ids(guild.id))
@@ -2831,11 +2843,11 @@ ticket_pending_names = set()  # channel names being created right now, so they a
 TICKET_TYPES = [
     ("Verification", "verification", "✅", "Get help with verifying"),
     ("Report a Member", "report", "🚨", "Report someone who is breaking the rules"),
-    ("Request a Role", "role", "🎭", "Ask for a role"),
+    ("Request a Role", "role", "💎", "Ask for a role"),
     ("Appeal", "appeal", "⚖️", "Appeal a punishment"),
     ("Contact Staff", "staff", "💬", "Talk to the staff team"),
     ("Request Alliance", "alliance", "🤝", "Ask for an alliance with the server"),
-    ("Cryons", "cryons", "❄️", "Request to gain or cash out Cryons"),
+    ("Cryons", "cryons", "❄️", "Answer the daily challenge or cash out Cryons"),
     ("Misc", "misc", "📌", "Anything that doesn't fit above"),
 ]
 TICKET_LABELS = {value: (label, emoji) for label, value, emoji, _ in TICKET_TYPES}
@@ -3277,6 +3289,19 @@ class TicketControlView(discord.ui.View):
             return
         await interaction.response.send_modal(TicketCloseModal())
 
+async def send_panel(channel, embed, view=None, banner=None):
+    kwargs = {"embed": embed}
+
+    if view is not None:
+        kwargs["view"] = view
+
+    if banner is not None:
+        if not banner.content_type or not banner.content_type.startswith("image/"):
+            raise ValueError("The banner must be an image file.")
+
+        kwargs["file"] = await banner.to_file()
+
+    return await channel.send(**kwargs)
 
 # --- Admin commands ---------------------------------------------------------
 def ticket_panel_embed():
@@ -3294,9 +3319,11 @@ description="Need help? Select a ticket type from the dropdown below to open a p
 @app_commands.describe(
     channel="Where to post the Open Ticket button",
     category="Category new ticket channels are created in (leave empty for none)",
+    banner="Optional image to display above the ticket embed",
 )
 async def ticketset(interaction: discord.Interaction, channel: discord.TextChannel,
-                    category: Optional[discord.CategoryChannel] = None):
+                    category: Optional[discord.CategoryChannel] = None,
+                    banner: Optional[discord.Attachment] = None):
     me = interaction.guild.me
     perms = channel.permissions_for(me)
     missing = [
@@ -3329,7 +3356,12 @@ async def ticketset(interaction: discord.Interaction, channel: discord.TextChann
     guild = interaction.guild
     old = get_ticket_settings(guild.id)
     try:
-        message = await channel.send(embed=ticket_panel_embed(), view=TicketPanelView())
+        message = await send_panel(
+            channel,
+            ticket_panel_embed(),
+            view=TicketPanelView(),
+            banner=banner,
+)
     except discord.HTTPException:
         await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
         return
@@ -3933,8 +3965,10 @@ class VerifyPanelView(discord.ui.View):
 @app_commands.describe(
     channel="Where to post the Verify button",
     role="The role members get when they pass the captcha",
+    banner="Optional image to display above the verification embed",
 )
-async def verifyset(interaction: discord.Interaction, channel: discord.TextChannel, role: discord.Role):
+async def verifyset(interaction: discord.Interaction, channel: discord.TextChannel,
+                    role: discord.Role, banner: Optional[discord.Attachment] = None):
     perms = channel.permissions_for(interaction.guild.me)
     missing = [
         name for name, ok in (
@@ -3967,9 +4001,14 @@ async def verifyset(interaction: discord.Interaction, channel: discord.TextChann
         color=COLOR,
     )
     try:
-        message = await channel.send(embed=panel, view=VerifyPanelView())
-    except discord.HTTPException:
-        await fail(interaction, f"I couldn't post in {channel.mention}.", after_defer=True)
+        message = await send_panel(
+            channel,
+            panel,
+            view=VerifyPanelView(),
+            banner=banner,
+        )
+    except (discord.HTTPException, ValueError):
+        await fail(interaction, f"I couldn't post the panel in {channel.mention}. Check that the banner is an image and I have permission to attach files.", after_defer=True)
         return
 
     db.execute(
