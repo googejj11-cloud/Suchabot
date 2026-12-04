@@ -1,3 +1,5 @@
-discord.py
+discord.py[voice]>=2.7
 python-dotenv
 Pillow
+yt-dlp[default,deno]
+imageio-ffmpeg

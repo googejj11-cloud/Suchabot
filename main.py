@@ -5575,6 +5575,9 @@ async def on_thread_delete(thread):
         fields=fields, footer=f"Thread ID: {thread.id}",
     ))
 
+import music
+
+music.setup(bot, db, COLOR, TRUSTED_USER_IDS)
 
 if __name__ == "__main__":
     if not TOKEN:
