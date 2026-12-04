@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-COLOR = discord.Color(ff5151)  # every embed the bot sends uses this
+COLOR = discord.Color(0xff5151)  # every embed the bot sends uses this
 
 TRUSTED_USER_IDS = {
     1200829381195616356,
