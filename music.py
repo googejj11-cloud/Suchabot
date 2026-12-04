@@ -110,11 +110,20 @@ async def fetch_json(url, params=None, timeout=10):
         raise MusicError("That service sent back something I couldn't read.")
 
 
+def deno_path():
+    try:
+        from deno import find_deno_bin
+
+        return str(find_deno_bin())
+    except (ImportError, OSError):
+        return shutil.which("deno")
+
+
 def ytdl_options(flat):
     options = {
         "format": "bestaudio[acodec=opus]/bestaudio/best",
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": False,
         "noplaylist": not flat,
         "playlistend": MaxPlaylist,
         "extract_flat": "in_playlist" if flat else False,
@@ -125,6 +134,9 @@ def ytdl_options(flat):
     cookies = os.path.join(BaseDir, "cookies.txt")
     if os.path.exists(cookies):
         options["cookiefile"] = cookies
+    deno = deno_path()
+    if deno:
+        options["js_runtimes"] = {"deno": {"path": deno}}
     return options
 
 
@@ -300,7 +312,12 @@ async def load_tracks(query):
         elif host_matches(host, "music.apple.com"):
             tracks = await from_apple(query)
         elif any(host_matches(host, domain) for domain in LinkDomains):
-            info = await extract(query, flat=True)
+            try:
+                info = await extract(query, flat=True)
+            except MusicError:
+                if not (host_matches(host, "youtube.com") or host == "youtu.be"):
+                    raise
+                return [await youtube_title_track(query)]
             entries = info.get("entries")
             if entries is None:
                 tracks = [track_from_entry(info)]
@@ -317,6 +334,17 @@ async def load_tracks(query):
     if not tracks:
         raise MusicError("I couldn't find any songs there.")
     return tracks
+
+
+async def youtube_title_track(url):
+    data = await fetch_json("https://www.youtube.com/oembed", {"url": url, "format": "json"})
+    return Track(
+        title=data.get("title") or "Unknown title",
+        artist=data.get("author_name", "").removesuffix(" - Topic"),
+        cover=data.get("thumbnail_url", ""),
+        page_url=url,
+        source_url=url,
+    )
 
 
 def pick_match(entries, duration):
@@ -348,7 +376,7 @@ async def enrich(track):
     track.cover = found.cover or track.cover
 
 
-async def resolve_stream(track):
+async def youtube_stream(track):
     url = track.source_url
     if not url:
         info = await extract(f"ytsearch5:{track.artist} {track.title} audio", flat=True)
@@ -356,6 +384,42 @@ async def resolve_stream(track):
     info = await extract(url)
     if info.get("entries"):
         info = list(info["entries"])[0]
+    return url, info
+
+
+def is_preview(info):
+    return "preview" in f"{info.get('format_id', '')} {info.get('url', '')}"
+
+
+async def soundcloud_stream(track):
+    title = clean_title(track.title)
+    artist = "" if " - " in title else track.artist.split(",")[0]
+    results = await extract(f"scsearch8:{artist} {title}".strip(), flat=True)
+    entries = [e for e in results.get("entries") or [] if e and e.get("url")]
+    if track.duration:
+        entries.sort(key=lambda e: abs((e.get("duration") or 0) - track.duration))
+    for entry in entries[:5]:
+        try:
+            info = await extract(entry["url"])
+        except MusicError:
+            continue
+        length = info.get("duration") or 0
+        if not info.get("url") or is_preview(info):
+            continue
+        if track.duration and abs(length - track.duration) > 15:
+            continue
+        if not track.duration and length < 45:
+            continue
+        return entry["url"], info
+    raise MusicError("YouTube is blocking me and I couldn't find a full copy on SoundCloud.")
+
+
+async def resolve_stream(track):
+    try:
+        url, info = await youtube_stream(track)
+    except MusicError:
+        url, info = await soundcloud_stream(track)
+        print(f"Music: using SoundCloud for {track.title!r}: {url}")
     if not info.get("url"):
         raise MusicError("I couldn't get audio for that song.")
     found = track_from_entry(info)
@@ -1118,6 +1182,12 @@ async def on_music_voice_update(member, before, after):
 def setup(client, database, color, trusted_ids):
     global bot, db, Color, TrustedIds
     bot, db, Color, TrustedIds = client, database, color, trusted_ids
+    cookies = os.path.join(BaseDir, "cookies.txt")
+    if os.path.exists(cookies):
+        print(f"Music: cookies.txt found ({os.path.getsize(cookies)} bytes)")
+    else:
+        print(f"Music: cookies.txt NOT found, expected at {cookies}")
+    print(f"Music: Deno {'found at ' + deno_path() if deno_path() else 'NOT found'}")
     db.execute("CREATE TABLE IF NOT EXISTS music_dj (guild_id INTEGER PRIMARY KEY, role_id INTEGER NOT NULL)")
     db.execute(
         "CREATE TABLE IF NOT EXISTS music_suggestions ("
