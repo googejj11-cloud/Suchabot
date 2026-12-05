@@ -1,7 +1,3 @@
-discord.py[voice]>=2.7
+discord.py
 python-dotenv
 Pillow
-yt-dlp[default]
-yt-dlp-ejs
-deno
-imageio-ffmpeg
