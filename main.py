@@ -45,10 +45,23 @@ intents = discord.Intents.default()
 intents.members = True          # privileged: join/leave/role/nickname logs
 intents.message_content = True  # privileged: message edit/delete content
 
-bot = commands.Bot(
+class TunaBot(commands.Bot):
+    async def setup_hook(self):
+        self.add_view(ColourView())
+        self.add_view(ColourView(custom_id=LEGACY_COLOUR_SELECT_ID))
+        self.add_view(TicketPanelView())
+        self.add_view(TicketControlView())
+        self.add_view(HoneypotView())
+        self.add_view(VerifyPanelView())
+
+        for synced in await self.tree.sync():
+            command_mentions[synced.name] = synced.mention
+
+
+bot = TunaBot(
     command_prefix=commands.when_mentioned,
     intents=intents,
-    max_messages=2000,  # how many recent messages are remembered for edit/delete logs
+    max_messages=2000,
     activity=discord.Activity(type=ACTIVITY_TYPE, name=ACTIVITY_TEXT),
     status=discord.Status.online,
 )
@@ -723,17 +736,6 @@ async def moderate(interaction, member, action, past, reason,
 # ---------------------------------------------------------------------------
 # Events
 # ---------------------------------------------------------------------------
-@bot.event
-async def setup_hook():
-    bot.add_view(ColourView())
-    bot.add_view(ColourView(custom_id=LEGACY_COLOUR_SELECT_ID))
-    bot.add_view(TicketPanelView())     # new
-    bot.add_view(TicketControlView())   # new
-    bot.add_view(HoneypotView())
-    bot.add_view(VerifyPanelView())
-    for synced in await bot.tree.sync():
-        command_mentions[synced.name] = synced.mention
-
 
 @bot.event
 async def on_ready():
@@ -3785,82 +3787,180 @@ def session_valid(session):
     return not session["done"] and time.monotonic() < session["expires"]
 
 
+
 async def session_expired(interaction):
-    await interaction.response.edit_message(
-        embed=make_embed("This verification has expired. Press the **Verify** button in the server to start again."),
-        attachments=[], view=None,
+    embed = make_embed(
+        "This verification has expired. Press the **Verify** button in the server to start again."
     )
+
+    if interaction.response.is_done():
+        await interaction.followup.send(
+            embed=embed,
+            ephemeral=True
+        )
+    elif interaction.message is not None:
+        await interaction.response.edit_message(
+            embed=embed,
+            attachments=[],
+            view=None
+        )
+    else:
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True
+        )
+
 
 
 async def submit_captcha(interaction, session, view, answer):
     guild = bot.get_guild(session["guild_id"])
+
     if guild is None or not session_valid(session):
         await session_expired(interaction)
         return
 
+    # Acknowledge the modal submission immediately
+    await interaction.response.defer(ephemeral=True, thinking=True)
+
+    message = session.get("message")
+
     if answer.strip().upper().replace(" ", "") == session["code"]:
         member = guild.get_member(session["user_id"])
-        row = db.execute("SELECT role_id FROM verify_settings WHERE guild_id = ?", (guild.id,)).fetchone()
+
+        row = db.execute(
+            "SELECT role_id FROM verify_settings WHERE guild_id = ?",
+            (guild.id,)
+        ).fetchone()
+
         role = guild.get_role(row[0]) if row else None
+
         if member is None or role is None:
             session["done"] = True
-            await interaction.response.edit_message(
-                embed=make_embed("I couldn't verify you. You may have left the server, or verification was changed."),
-                attachments=[], view=None,
+
+            if message:
+                await message.edit(
+                    embed=make_embed(
+                        "I couldn't verify you. You may have left the server, or verification was changed."
+                    ),
+                    attachments=[],
+                    view=None
+                )
+
+            await interaction.followup.send(
+                "Verification couldn't be completed.",
+                ephemeral=True
             )
             return
+
         try:
-            await member.add_roles(role, reason="Passed the verification captcha")
+            await member.add_roles(
+                role,
+                reason="Passed the verification captcha"
+            )
         except discord.HTTPException:
-            await interaction.response.edit_message(
-                embed=make_embed("You solved it, but I couldn't give you the role. Please tell an admin."),
-                attachments=[], view=None,
+            if message:
+                await message.edit(
+                    embed=make_embed(
+                        "You solved it, but I couldn't give you the role. Please tell an admin."
+                    ),
+                    attachments=[],
+                    view=None
+                )
+
+            await interaction.followup.send(
+                "I couldn't give you the verification role.",
+                ephemeral=True
             )
             return
 
         removed = None
         unverified = guild.get_role(get_unverified_role_id(guild.id) or 0)
+
         if unverified is not None and unverified in member.roles:
             try:
-                await member.remove_roles(unverified, reason="Passed the verification captcha")
+                await member.remove_roles(
+                    unverified,
+                    reason="Passed the verification captcha"
+                )
                 removed = unverified
             except discord.HTTPException:
                 pass
 
         session["done"] = True
-        await interaction.response.edit_message(
-            embed=info_embed(title="You're Verified!", description=f"You now have access to **{guild.name}**. Welcome!"),
-            attachments=[], view=None,
+
+        if message:
+            await message.edit(
+                embed=info_embed(
+                    title="You're Verified!",
+                    description=f"You now have access to **{guild.name}**. Welcome!"
+                ),
+                attachments=[],
+                view=None
+            )
+
+        await interaction.followup.send(
+            "You've successfully verified!",
+            ephemeral=True
         )
+
         fields = [("Role Added", role.mention, True)]
+
         if removed:
             fields.append(("Role Removed", removed.mention, True))
+
         await send_log(guild, log_embed(
-            "Member Verified", user=member,
+            "Member Verified",
+            user=member,
             description=f"{member.mention} passed the captcha.",
             fields=fields,
         ))
         return
 
     session["attempts"] -= 1
+
     if session["attempts"] <= 0:
         session["done"] = True
-        await interaction.response.edit_message(
-            embed=make_embed("Too many incorrect attempts. Press the **Verify** button in the server to try again."),
-            attachments=[], view=None,
+
+        if message:
+            await message.edit(
+                embed=make_embed(
+                    "Too many incorrect attempts. Press the **Verify** button in the server to try again."
+                ),
+                attachments=[],
+                view=None
+            )
+
+        await interaction.followup.send(
+            "You've used all your captcha attempts.",
+            ephemeral=True
         )
+
         member = guild.get_member(session["user_id"])
+
         if member is not None:
             await send_log(guild, log_embed(
-                "Verification Failed", user=member,
+                "Verification Failed",
+                user=member,
                 description=f"{member.mention} used all their captcha attempts.",
             ))
         return
 
-    file = await new_captcha(session)  # a wrong answer gets a brand new image
-    await interaction.response.edit_message(
-        embed=verify_dm_embed(guild, session, "That wasn't right. Here's a new captcha."),
-        attachments=[file], view=view,
+    file = await new_captcha(session)
+
+    if message:
+        await message.edit(
+            embed=verify_dm_embed(
+                guild,
+                session,
+                "That wasn't right. Here's a new captcha."
+            ),
+            attachments=[file],
+            view=view
+        )
+
+    await interaction.followup.send(
+        "Incorrect code. I've sent you a new captcha.",
+        ephemeral=True
     )
 
 
@@ -3899,12 +3999,19 @@ class VerifyDMView(discord.ui.View):
     @discord.ui.button(label="New Code", style=discord.ButtonStyle.secondary)
     async def new_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = bot.get_guild(self.session["guild_id"])
+
         if guild is None or not session_valid(self.session):
             await session_expired(interaction)
             return
+
+        await interaction.response.defer()
+
         file = await new_captcha(self.session)
-        await interaction.response.edit_message(
-            embed=verify_dm_embed(guild, self.session), attachments=[file], view=self,
+
+        await interaction.edit_original_response(
+            embed=verify_dm_embed(guild, self.session),
+            attachments=[file],
+            view=self,
         )
 
 
@@ -3934,20 +4041,24 @@ async def start_verification(interaction):
                "attempts": CAPTCHA_ATTEMPTS, "done": False}
     verify_sessions[member.id] = session
 
+
     file = await new_captcha(session)
     try:
-        await member.send(embed=verify_dm_embed(guild, session), file=file, view=VerifyDMView(session))
+        session["message"] = await member.send(
+            embed=verify_dm_embed(guild, session),
+            file=file,
+            view=VerifyDMView(session)
+        )
     except discord.HTTPException:
         session["done"] = True
-        await interaction.followup.send(embed=make_embed(
-            "I couldn't DM you. Turn on **Direct Messages** from server members "
-            "(Server name → Privacy Settings), then press Verify again."
-        ), ephemeral=True)
+        await interaction.followup.send(
+            embed=make_embed(
+                "I couldn't DM you. Turn on **Direct Messages** from server members "
+                "(Server name → Privacy Settings), then press Verify again."
+            ),
+            ephemeral=True
+        )
         return
-    await interaction.followup.send(
-        embed=make_embed("I've sent you a DM with the next steps. Check your messages!"), ephemeral=True
-    )
-
 
 class VerifyPanelView(discord.ui.View):
     def __init__(self):
@@ -4435,10 +4546,15 @@ class EventEditModal(discord.ui.Modal, title="Edit Event"):
         )
         db.commit()
         updated = get_event(guild.id, self.event_id)
+
+        await interaction.response.defer(ephemeral=True)
+
         await refresh_event_post(guild, updated)
-        await interaction.response.send_message(
-            embed=make_embed("Your event has been updated."), ephemeral=True
-        )
+
+        await interaction.followup.send(
+        embed=make_embed("Your event has been updated."),
+        ephemeral=True
+        )   
         await send_log(guild, info_embed(
             title="Event Edited",
             description=f"**{updated['title']}** was edited.",
@@ -4446,53 +4562,82 @@ class EventEditModal(discord.ui.Modal, title="Edit Event"):
         ))
 
 
+
 class WinnerSelect(discord.ui.UserSelect):
     def __init__(self, event_id):
-        super().__init__(placeholder="Select the winner(s)...", min_values=1, max_values=10)
+        super().__init__(
+            placeholder="Select the winner(s)...",
+            min_values=1,
+            max_values=10
+        )
         self.event_id = event_id
 
     async def callback(self, interaction: discord.Interaction):
         guild = interaction.guild
         event = get_event(guild.id, self.event_id)
+
         if event is None or event["status"] not in ("started", "ended"):
             await interaction.response.edit_message(
-                embed=make_embed("This event isn't running any more."), view=None
+                embed=make_embed("This event isn't running any more."),
+                view=None
             )
             return
+
         if not is_event_host(interaction.user, event):
             await interaction.response.edit_message(
-                embed=make_embed("Only the event hosts can add winners."), view=None
+                embed=make_embed("Only the event hosts can add winners."),
+                view=None
             )
             return
 
         users = [u for u in self.values if not u.bot]
+
         if not users:
             await interaction.response.edit_message(
-                embed=make_embed("Bots can't win events."), view=None
+                embed=make_embed("Bots can't win events."),
+                view=None
             )
             return
 
         winners = [w for w in event["winners"].split(",") if w]
         added = []
+
         for user in users:
             if str(user.id) not in winners:
                 winners.append(str(user.id))
                 added.append(user)
-        db.execute("UPDATE events SET winners = ? WHERE id = ?", (",".join(winners), self.event_id))
-        db.commit()
-        await refresh_event_post(guild, get_event(guild.id, self.event_id))
 
-        if added:
-            text = f"Added {' '.join(u.mention for u in added)} as winner(s)."
-        else:
-            text = "They were already winners."
-        await interaction.response.edit_message(embed=make_embed(text), view=None)
+        db.execute(
+            "UPDATE events SET winners = ? WHERE id = ?",
+            (",".join(winners), self.event_id)
+        )
+        db.commit()
+
+        text = (
+            f"Added {' '.join(u.mention for u in added)} as winner(s)."
+            if added else "They were already winners."
+        )
+
+        await interaction.response.defer()
+
+        await refresh_event_post(
+            guild,
+            get_event(guild.id, self.event_id)
+        )
+
+        await interaction.edit_original_response(
+            embed=make_embed(text),
+            view=None
+        )
+
         if added:
             await send_log(guild, info_embed(
                 title="Event Winner Added",
                 description=f"**{event['title']}**",
-                fields=[("Winner(s)", " ".join(u.mention for u in added), False),
-                        ("Added By", interaction.user.mention, True)],
+                fields=[
+                    ("Winner(s)", " ".join(u.mention for u in added), False),
+                    ("Added By", interaction.user.mention, True)
+                ],
             ))
 
 
@@ -4560,25 +4705,37 @@ class EventView(discord.ui.View):
         await interaction.response.send_modal(EventEditModal(event))
 
 
-    @discord.ui.button(label="Add Winner", style=discord.ButtonStyle.success, custom_id="event:winner", row=1)
-    async def winner_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Acknowledge the interaction immediately
-        await interaction.response.defer(ephemeral=True)
-
+    @discord.ui.button(
+        label="Add Winner",
+        style=discord.ButtonStyle.success,
+        custom_id="event:winner",
+        row=1
+    )
+    async def winner_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
         event = get_event_by_message(interaction.message.id)
+
         if event is None or event["status"] not in ("started", "ended"):
-            await fail(interaction, "Winners can only be added once the event has started.")
+            await fail(
+                interaction,
+                "Winners can only be added once the event has started."
+            )
             return
 
         if not is_event_host(interaction.user, event):
-            await fail(interaction, "Only the event hosts can add winners.")
+            await fail(
+                interaction,
+                "Only the event hosts can add winners."
+            )
             return
 
         picker = discord.ui.View(timeout=120)
         picker.add_item(WinnerSelect(event["id"]))
 
-        # Send the picker as a follow-up instead
-        await interaction.followup.send(
+        await interaction.response.send_message(
             embed=make_embed("Select the winner(s) of this event."),
             view=picker,
             ephemeral=True
