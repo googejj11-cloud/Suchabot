@@ -4559,20 +4559,31 @@ class EventView(discord.ui.View):
             return
         await interaction.response.send_modal(EventEditModal(event))
 
+
     @discord.ui.button(label="Add Winner", style=discord.ButtonStyle.success, custom_id="event:winner", row=1)
     async def winner_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # Acknowledge the interaction immediately
+        await interaction.response.defer(ephemeral=True)
+
         event = get_event_by_message(interaction.message.id)
         if event is None or event["status"] not in ("started", "ended"):
             await fail(interaction, "Winners can only be added once the event has started.")
             return
+
         if not is_event_host(interaction.user, event):
             await fail(interaction, "Only the event hosts can add winners.")
             return
+
         picker = discord.ui.View(timeout=120)
         picker.add_item(WinnerSelect(event["id"]))
-        await interaction.response.send_message(
-            embed=make_embed("Select the winner(s) of this event."), view=picker, ephemeral=True
+
+        # Send the picker as a follow-up instead
+        await interaction.followup.send(
+            embed=make_embed("Select the winner(s) of this event."),
+            view=picker,
+            ephemeral=True
         )
+
 
     @discord.ui.button(label="End Event", style=discord.ButtonStyle.danger, custom_id="event:end", row=1)
     async def end_button(self, interaction: discord.Interaction, button: discord.ui.Button):
