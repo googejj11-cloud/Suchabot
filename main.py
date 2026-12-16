@@ -53,6 +53,7 @@ class TunaBot(commands.Bot):
         self.add_view(TicketControlView())
         self.add_view(HoneypotView())
         self.add_view(VerifyPanelView())
+        self.add_view(SelfRoleView())
 
         for synced in await self.tree.sync():
             command_mentions[synced.name] = synced.mention
@@ -401,6 +402,66 @@ def set_colour_panel(guild_id, channel_id, message_id):
     )
     db.commit()
 
+# ---------------------------------------------------------------------------
+# Self roles
+# ---------------------------------------------------------------------------
+MAX_SELF_ROLES = 25
+SELF_ROLE_SELECT_ID = "self_roles:select"
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS self_roles ("
+    "guild_id INTEGER NOT NULL, role_id INTEGER NOT NULL, "
+    "PRIMARY KEY (guild_id, role_id))"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS self_role_settings ("
+    "guild_id INTEGER PRIMARY KEY, channel_id INTEGER, message_id INTEGER)"
+)
+db.commit()
+
+
+def self_role_ids(guild_id):
+    rows = db.execute(
+        "SELECT role_id FROM self_roles WHERE guild_id = ? ORDER BY rowid",
+        (guild_id,),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def add_self_role(guild_id, role_id):
+    cursor = db.execute(
+        "INSERT OR IGNORE INTO self_roles (guild_id, role_id) VALUES (?, ?)",
+        (guild_id, role_id),
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def remove_self_role(guild_id, role_id):
+    cursor = db.execute(
+        "DELETE FROM self_roles WHERE guild_id = ? AND role_id = ?",
+        (guild_id, role_id),
+    )
+    db.commit()
+    return cursor.rowcount > 0
+
+
+def get_self_role_panel(guild_id):
+    row = db.execute(
+        "SELECT channel_id, message_id FROM self_role_settings WHERE guild_id = ?",
+        (guild_id,),
+    ).fetchone()
+    return row if row and row[0] and row[1] else None
+
+
+def set_self_role_panel(guild_id, channel_id, message_id):
+    db.execute(
+        "INSERT INTO self_role_settings (guild_id, channel_id, message_id) "
+        "VALUES (?, ?, ?) ON CONFLICT(guild_id) DO UPDATE SET "
+        "channel_id = excluded.channel_id, message_id = excluded.message_id",
+        (guild_id, channel_id, message_id),
+    )
+    db.commit()
 
 def ranked_members(guild):
     """[(user_id, xp)] for members currently in the server, highest XP first."""
@@ -2638,6 +2699,177 @@ async def refresh_colour_panel(guild):
         return "missing"
     return "updated"
 
+# ---------------------------------------------------------------------------
+# Self role dropdown
+# ---------------------------------------------------------------------------
+
+async def handle_self_role_choice(interaction, choice):
+    guild = interaction.guild
+    member = interaction.user
+
+    if guild is None or not isinstance(member, discord.Member):
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    if not choice.isdigit():
+        await interaction.followup.send(
+            embed=make_embed("That self-role selection is invalid."),
+            ephemeral=True,
+        )
+        return
+
+    role_id = int(choice)
+
+    if role_id not in self_role_ids(guild.id):
+        await interaction.followup.send(
+            embed=make_embed("That self-role is no longer available. Please try again."),
+            ephemeral=True,
+        )
+        return
+
+    role = guild.get_role(role_id)
+
+    if role is None:
+        await interaction.followup.send(
+            embed=make_embed("That role no longer exists."),
+            ephemeral=True,
+        )
+        return
+
+    if risky_permissions(role):
+        await interaction.followup.send(
+            embed=make_embed("I can't give you that role because it has powerful permissions."),
+            ephemeral=True,
+        )
+        return
+
+    try:
+        if role in member.roles:
+            await member.remove_roles(
+                role, reason="Member removed their self-role"
+            )
+            description = f"You have removed {role.mention}."
+            action = "Removed"
+        else:
+            await member.add_roles(
+                role, reason="Member selected a self-role"
+            )
+            description = f"You have received {role.mention}."
+            action = "Added"
+
+    except discord.HTTPException:
+        await interaction.followup.send(
+            embed=make_embed(
+                "I couldn't change your role. Please ask an admin to check my permissions."
+            ),
+            ephemeral=True,
+        )
+        return
+
+    await interaction.followup.send(
+        embed=make_embed(description),
+        ephemeral=True,
+    )
+
+    await send_log(
+        guild,
+        log_embed(
+            f"Self Role {action}",
+            user=member,
+            fields=[("Role", role.mention, True)],
+        ),
+    )
+
+
+class SelfRoleSelect(discord.ui.Select):
+    def __init__(self, options=None):
+        super().__init__(
+            custom_id=SELF_ROLE_SELECT_ID,
+            placeholder="Choose a self role...",
+            min_values=1,
+            max_values=1,
+            options=options or [
+                discord.SelectOption(label="Loading...", value="loading")
+            ],
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await handle_self_role_choice(
+            interaction, interaction.data["values"][0]
+        )
+
+
+class SelfRoleView(discord.ui.View):
+    def __init__(self, options=None):
+        super().__init__(timeout=None)
+        self.add_item(SelfRoleSelect(options))
+
+
+def self_role_panel_contents(guild):
+    roles = [
+        guild.get_role(role_id)
+        for role_id in self_role_ids(guild.id)
+    ]
+    roles = [role for role in roles if role is not None]
+
+    if not roles:
+        return info_embed(
+            title="Self Roles",
+            description="No self-roles have been added yet."
+        ), None
+
+    options = [
+        discord.SelectOption(
+            label=clip(role.name, 100),
+            value=str(role.id),
+            emoji=colour_emoji(role.color),
+        )
+        for role in roles
+    ]
+
+    embed = info_embed(
+        title="Self Roles",
+        description=(
+            "Choose a role from the dropdown below to receive it.\n"
+            "Select a role you already have to remove it.\n\n"
+            "You can have multiple self-roles at once."
+        ),
+        fields=[
+            (
+                "Available Roles",
+                "\n".join(
+                    f"{colour_emoji(role.color)} {role.mention}"
+                    for role in roles
+                ),
+                False,
+            )
+        ],
+    )
+
+    return embed, SelfRoleView(options)
+
+
+async def refresh_self_role_panel(guild):
+    panel = get_self_role_panel(guild.id)
+
+    if panel is None:
+        return "none"
+
+    channel = guild.get_channel(panel[0])
+
+    if channel is None:
+        return "missing"
+
+    embed, view = self_role_panel_contents(guild)
+
+    try:
+        message = await channel.fetch_message(panel[1])
+        await message.edit(embed=embed, view=view)
+    except discord.HTTPException:
+        return "missing"
+
+    return "updated"
 
 def panel_status(status):
     return {
@@ -2795,6 +3027,201 @@ async def removecolour(interaction: discord.Interaction, role: discord.Role):
     await interaction.followup.send(embed=embed)
     await send_log(guild, embed)
 
+# ---------------------------------------------------------------------------
+# Self role admin commands
+# ---------------------------------------------------------------------------
+
+@bot.tree.command(
+    name="selfroleset",
+    description="Set the channel for the self-role dropdown"
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(
+    channel="Where to post the self-role dropdown",
+    banner="Optional image to display above the self-role embed",
+)
+async def selfroleset(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    banner: Optional[discord.Attachment] = None,
+):
+    me = interaction.guild.me
+    perms = channel.permissions_for(me)
+
+    missing = [
+        name for name, ok in (
+            ("View Channel", perms.view_channel),
+            ("Send Messages", perms.send_messages),
+            ("Embed Links", perms.embed_links),
+        ) if not ok
+    ]
+
+    if missing:
+        await fail(
+            interaction,
+            f"I'm missing these permissions in {channel.mention}: {', '.join(missing)}."
+        )
+        return
+
+    if not me.guild_permissions.manage_roles:
+        await fail(
+            interaction,
+            "I need the **Manage Roles** permission to hand out self-roles."
+        )
+        return
+
+    await interaction.response.defer()
+
+    guild = interaction.guild
+    old = get_self_role_panel(guild.id)
+    embed, view = self_role_panel_contents(guild)
+
+    try:
+        message = await send_panel(
+            channel,
+            embed,
+            view=view,
+            banner=banner,
+        )
+    except (discord.HTTPException, ValueError):
+        await fail(
+            interaction,
+            f"I couldn't post the panel in {channel.mention}. "
+            "Check that the banner is an image and I have permission to attach files.",
+            after_defer=True,
+        )
+        return
+
+    set_self_role_panel(guild.id, channel.id, message.id)
+
+    if old and old[1] != message.id:
+        old_channel = guild.get_channel(old[0])
+        if old_channel is not None:
+            try:
+                await (await old_channel.fetch_message(old[1])).delete()
+            except (discord.HTTPException, ValueError):
+                pass
+
+    count = len(self_role_ids(guild.id))
+
+    result = info_embed(
+        title="Self Role Channel Set",
+        description=(
+            f"The self-role dropdown is now in {channel.mention}."
+            if count
+            else f"The self-role panel is now in {channel.mention}. "
+                 "Use /selfroleadd to add roles people can pick."
+        ),
+        fields=[
+            ("Channel", channel.mention, True),
+            ("Self Roles", str(count), True),
+            ("Set By", interaction.user.mention, False),
+        ],
+    )
+
+    await interaction.followup.send(embed=result)
+    await send_log(guild, result)
+
+
+@bot.tree.command(
+    name="selfroleadd",
+    description="Add a role to the self-role dropdown"
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The role members can choose")
+async def selfroleadd(
+    interaction: discord.Interaction,
+    role: discord.Role,
+):
+    guild = interaction.guild
+
+    error = await check_role_usable(interaction, role, "self-role")
+
+    if not error:
+        risky = risky_permissions(role)
+
+        if risky:
+            error = (
+                f"{role.mention} has powerful permissions "
+                f"({', '.join(risky[:4])}) and anyone can pick self-roles. "
+                "Use a normal role."
+            )
+        elif role.id in self_role_ids(guild.id):
+            error = f"{role.mention} is already a self-role."
+        elif len(self_role_ids(guild.id)) >= MAX_SELF_ROLES:
+            error = f"You can have at most {MAX_SELF_ROLES} self-roles."
+
+    if error:
+        await fail(interaction, error)
+        return
+
+    await interaction.response.defer()
+
+    add_self_role(guild.id, role.id)
+    status = await refresh_self_role_panel(guild)
+
+    embed = info_embed(
+        title="Self Role Added",
+        description=f"Members can now pick {role.mention} from the self-role dropdown.",
+        fields=[
+            ("Role", role.mention, True),
+            ("Self Roles Available", str(len(self_role_ids(guild.id))), True),
+            ("Dropdown", {
+                "updated": "The dropdown was updated.",
+                "none": "No self-role channel has been set.",
+                "missing": "The dropdown message could not be found. Use /selfroleset to repost it.",
+            }[status], False),
+            ("Added By", interaction.user.mention, False),
+        ],
+    )
+
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
+
+
+@bot.tree.command(
+    name="selfroleremove",
+    description="Remove a role from the self-role dropdown"
+)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The self-role to remove")
+async def selfroleremove(
+    interaction: discord.Interaction,
+    role: discord.Role,
+):
+    guild = interaction.guild
+
+    if not remove_self_role(guild.id, role.id):
+        await fail(interaction, f"{role.mention} isn't a self-role.")
+        return
+
+    await interaction.response.defer()
+
+    status = await refresh_self_role_panel(guild)
+
+    embed = info_embed(
+        title="Self Role Removed",
+        description=f"{role.mention} is no longer in the self-role dropdown.",
+        fields=[
+            ("Role", role.mention, True),
+            ("Self Roles Available", str(len(self_role_ids(guild.id))), True),
+            ("Dropdown", {
+                "updated": "The dropdown was updated.",
+                "none": "No self-role channel has been set.",
+                "missing": "The dropdown message could not be found. Use /selfroleset to repost it.",
+            }[status], False),
+            ("Removed By", interaction.user.mention, False),
+        ],
+    )
+
+    await interaction.followup.send(embed=embed)
+    await send_log(guild, embed)
 
 @bot.listen("on_guild_role_delete")
 async def colour_role_deleted(role):
