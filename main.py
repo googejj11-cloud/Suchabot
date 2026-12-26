@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
-COLOR = discord.Color(0xff5151)  # every embed the bot sends uses this
+COLOR = discord.Color(0x2fff88)  # every embed the bot sends uses this
 
 TRUSTED_USER_IDS = {
     1200829381195616356,
@@ -5768,6 +5768,9 @@ def draw_board(game, column=None, row=None, over=False):
             pos = (x, y)
             if pos in game.revealed:
                 number = game.number(pos)
+                if number == 0:  # empty square: a flat, sunken tile with no number
+                    draw.rounded_rectangle(box, radius=6, fill=(34, 25, 28), outline=(62, 46, 50), width=2)
+                    continue
                 draw.rounded_rectangle(box, radius=6, fill=number_colours[number])
                 draw.text(centre, str(number), font=font, fill="white", anchor="mm")
                 continue
