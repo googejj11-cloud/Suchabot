@@ -5672,6 +5672,512 @@ async def snowremove(interaction: discord.Interaction, user: discord.Member,
     await send_log(interaction.guild, embed)
 
 # ---------------------------------------------------------------------------
+# Minesweeper: /minesweeper and /mineleaderboard
+# Paste this block into main.py, just above the "/setlogs" section.
+# It must be BELOW the verification block (it uses Image, ImageDraw and captcha_font).
+# ---------------------------------------------------------------------------
+db.execute(
+    "CREATE TABLE IF NOT EXISTS mine_wins ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+    "difficulty TEXT NOT NULL, stars INTEGER NOT NULL, seconds INTEGER NOT NULL, "
+    "completed_at INTEGER NOT NULL)"
+)
+db.commit()
+
+# difficulty -> (label, board size, mines, stars)
+MINE_LEVELS = {
+    "easy": ("Easy", 8, 8, 1),
+    "medium": ("Medium", 10, 13, 2),
+    "hard": ("Hard", 12, 28, 3),
+    "extreme": ("Extreme", 14, 45, 5),
+}
+MINE_LETTERS = "ABCDEFGHIJKLMN"
+MINE_TIMEOUT = 900  # seconds without a move before a game is abandoned
+mine_games = {}  # (guild_id, user_id) -> their active MineView
+
+
+def star_text(stars):
+    return "★" * stars + "☆" * (5 - stars)
+
+
+class MineGame:
+    def __init__(self, difficulty):
+        self.difficulty = difficulty
+        self.label, self.size, self.mine_count, self.stars = MINE_LEVELS[difficulty]
+        self.mines = set()  # placed on the first dig, so the first dig is always safe
+        self.revealed = set()
+        self.flags = set()
+        self.exploded = None
+        self.started = None
+
+    def neighbours(self, cell):
+        x, y = cell
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                nx, ny = x + dx, y + dy
+                if (dx or dy) and 0 <= nx < self.size and 0 <= ny < self.size:
+                    yield nx, ny
+
+    def number(self, cell):
+        return sum(n in self.mines for n in self.neighbours(cell))
+
+    def dig(self, cell):
+        if not self.mines:
+            safe = {cell, *self.neighbours(cell)}
+            cells = [(x, y) for x in range(self.size) for y in range(self.size) if (x, y) not in safe]
+            self.mines = set(random.sample(cells, self.mine_count))
+            self.started = time.monotonic()
+        if cell in self.mines:
+            self.exploded = cell
+            return
+        stack = [cell]
+        while stack:  # opening a 0 also opens everything around it
+            current = stack.pop()
+            if current in self.revealed:
+                continue
+            self.revealed.add(current)
+            self.flags.discard(current)
+            if self.number(current) == 0:
+                stack.extend(self.neighbours(current))
+
+    @property
+    def won(self):
+        return len(self.revealed) == self.size ** 2 - self.mine_count
+
+
+def draw_board(game, column=None, row=None, over=False):
+    cell, margin = 44, 34
+    side = margin + game.size * cell + 4
+    image = Image.new("RGB", (side, side), (49, 36, 40))
+    draw = ImageDraw.Draw(image)
+    font = captcha_font(24)
+    small = captcha_font(18)
+    number_colours = [(52, 132, 190), (52, 132, 190), (58, 145, 90), (190, 70, 70),
+                      (125, 85, 180), (180, 115, 40), (40, 140, 140), (90, 90, 90), (60, 60, 60)]
+
+    for i in range(game.size):
+        middle = margin + i * cell + cell // 2
+        draw.text((middle, margin // 2), MINE_LETTERS[i], font=small, fill=(220, 220, 220), anchor="mm")
+        draw.text((margin // 2, middle), str(i + 1), font=small, fill=(220, 220, 220), anchor="mm")
+
+    for x in range(game.size):
+        for y in range(game.size):
+            left, top = margin + x * cell, margin + y * cell
+            box = [left + 2, top + 2, left + cell - 2, top + cell - 2]
+            centre = (left + cell // 2, top + cell // 2)
+            pos = (x, y)
+            if pos in game.revealed:
+                number = game.number(pos)
+                draw.rounded_rectangle(box, radius=6, fill=number_colours[number])
+                draw.text(centre, str(number), font=font, fill="white", anchor="mm")
+                continue
+            draw.rounded_rectangle(box, radius=6, fill=(78, 58, 63))
+            cx, cy = centre
+            if over and pos in game.mines:
+                if pos == game.exploded:
+                    draw.rounded_rectangle(box, radius=6, fill=(230, 80, 60))
+                draw.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill=(20, 20, 20))
+                for dx, dy in ((15, 0), (0, 15), (11, 11), (11, -11)):
+                    draw.line([cx - dx, cy - dy, cx + dx, cy + dy], fill=(20, 20, 20), width=3)
+            elif pos in game.flags:
+                draw.line([cx - 6, cy - 13, cx - 6, cy + 13], fill="white", width=3)
+                draw.polygon([(cx - 5, cy - 13), (cx + 13, cy - 6), (cx - 5, cy + 1)], fill=(255, 81, 81))
+
+    yellow = (255, 215, 80)  # outline the selected column, row and square
+    if column is not None:
+        left = margin + column * cell
+        draw.rectangle([left, margin, left + cell, side - 4], outline=yellow, width=1)
+    if row is not None:
+        top = margin + row * cell
+        draw.rectangle([margin, top, side - 4, top + cell], outline=yellow, width=1)
+    if column is not None and row is not None:
+        left, top = margin + column * cell, margin + row * cell
+        draw.rectangle([left, top, left + cell, top + cell], outline=yellow, width=4)
+
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    buffer.seek(0)
+    return discord.File(buffer, filename="minesweeper.png")
+
+
+def mine_embed(view, note=None):
+    game = view.game
+    header = (f"**# {game.size} × {game.size}  |  💣 {game.mine_count}  |  {star_text(game.stars)}**\n"
+              f"{view.player.mention} · {game.label} · 🚩 {len(game.flags)}")
+    embed = info_embed(title="Minesweeper",
+                       description=f"{header}\n{note}" if note else header)
+    embed.set_image(url="attachment://minesweeper.png")
+    return embed
+
+
+class MineSelect(discord.ui.Select):
+    def __init__(self, axis, size, row):
+        values = MINE_LETTERS[:size] if axis == "column" else [str(i + 1) for i in range(size)]
+        super().__init__(
+            placeholder=f"Choose a {axis}...", row=row,
+            options=[discord.SelectOption(label=f"{axis.title()} {v}", value=str(i))
+                     for i, v in enumerate(values)],
+        )
+        self.axis = axis
+
+    async def callback(self, interaction: discord.Interaction):
+        value = int(self.values[0])
+        setattr(self.view, self.axis, value)
+        for option in self.options:  # keep the choice showing after the edit
+            option.default = option.value == str(value)
+        await self.view.update(interaction)
+
+
+class MineView(discord.ui.View):
+    def __init__(self, player, guild_id, difficulty):
+        super().__init__(timeout=MINE_TIMEOUT)
+        self.player = player
+        self.key = (guild_id, player.id)
+        self.game = MineGame(difficulty)
+        self.column = None
+        self.row = None
+        self.message = None
+        self.lock = asyncio.Lock()
+        self.add_item(MineSelect("column", self.game.size, 0))
+        self.add_item(MineSelect("row", self.game.size, 1))
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.player.id:
+            await fail(interaction, "This isn't your game. Start your own with /minesweeper.")
+            return False
+        return True
+
+    def close(self):
+        self.stop()
+        if mine_games.get(self.key) is self:
+            del mine_games[self.key]
+
+    async def update(self, interaction, note=None, over=False):
+        await interaction.response.defer()
+        async with self.lock:
+            over = over or self.is_finished()
+            await interaction.edit_original_response(
+                embed=mine_embed(self, note),
+                attachments=[draw_board(self.game, None if over else self.column,
+                                        None if over else self.row, over)],
+                view=None if over else self,
+            )
+
+    async def chosen_cell(self, interaction):
+        if self.is_finished():
+            await fail(interaction, "This game is over.")
+        elif self.column is None or self.row is None:
+            await fail(interaction, "Pick a column and a row first.")
+        else:
+            return self.column, self.row
+        return None
+
+    @discord.ui.button(label="Dig", emoji="⛏️", style=discord.ButtonStyle.success, row=2)
+    async def dig_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cell = await self.chosen_cell(interaction)
+        if cell is None:
+            return
+        game = self.game
+        if cell in game.flags:
+            await fail(interaction, "That square is flagged. Press Flag to remove the flag first.")
+            return
+        if cell in game.revealed:
+            await fail(interaction, "You've already dug that square.")
+            return
+
+        game.dig(cell)
+        if game.exploded:
+            self.close()
+            await self.update(interaction, "💥 **You hit a mine!** Better luck next time.", over=True)
+        elif game.won:
+            self.close()  # closed before saving, so a win can only be counted once
+            seconds = int(time.monotonic() - game.started)
+            db.execute(
+                "INSERT INTO mine_wins (guild_id, user_id, difficulty, stars, seconds, completed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (self.key[0], self.player.id, game.difficulty, game.stars, seconds, int(time.time())),
+            )
+            db.commit()
+            await self.update(
+                interaction,
+                f"🎉 **Board cleared in {seconds}s!** You earned **{game.stars} "
+                f"star{'s' if game.stars != 1 else ''}**.",
+                over=True,
+            )
+        else:
+            await self.update(interaction)
+
+    @discord.ui.button(label="Flag", emoji="🚩", style=discord.ButtonStyle.primary, row=2)
+    async def flag_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cell = await self.chosen_cell(interaction)
+        if cell is None:
+            return
+        if cell in self.game.revealed:
+            await fail(interaction, "You can't flag a square you've dug.")
+            return
+        self.game.flags ^= {cell}
+        await self.update(interaction)
+
+    @discord.ui.button(label="Give Up", style=discord.ButtonStyle.danger, row=2)
+    async def quit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.close()
+        await self.update(interaction, "You gave up.", over=True)
+
+    async def on_timeout(self):
+        self.close()
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=mine_embed(self, "⌛ Game timed out."),
+                                        attachments=[draw_board(self.game, over=True)], view=None)
+            except discord.HTTPException:
+                pass
+
+
+@bot.tree.command(name="minesweeper", description="Play a game of minesweeper")
+@app_commands.guild_only()
+@app_commands.describe(difficulty="Harder boards are worth more stars")
+@app_commands.choices(difficulty=[
+    app_commands.Choice(name=f"{label} ({size}x{size}, {stars} star{'s' if stars != 1 else ''})", value=key)
+    for key, (label, size, _, stars) in MINE_LEVELS.items()
+])
+async def minesweeper(interaction: discord.Interaction, difficulty: app_commands.Choice[str]):
+    key = (interaction.guild.id, interaction.user.id)
+    if key in mine_games:
+        await fail(interaction, "You already have a game running. Finish it or press **Give Up**.")
+        return
+    view = MineView(interaction.user, interaction.guild.id, difficulty.value)
+    mine_games[key] = view
+    try:
+        await interaction.response.send_message(
+            embed=mine_embed(view), file=draw_board(view.game), view=view
+        )
+        sent = await interaction.original_response()
+        # a normal message object can still be edited after the 15 minute command token expires
+        view.message = interaction.channel.get_partial_message(sent.id)
+    except discord.HTTPException:
+        view.close()
+        raise
+
+
+# --- Leaderboard -------------------------------------------------------------
+def week_start():
+    """Unix time of the most recent Monday 00:00 UTC."""
+    now = datetime.now(timezone.utc)
+    monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(monday.timestamp())
+
+
+def mine_leaderboard_embed(guild, weekly):
+    rows = db.execute(
+        "SELECT user_id, SUM(stars) AS total, COUNT(*) AS wins FROM mine_wins "
+        "WHERE guild_id = ? AND completed_at >= ? GROUP BY user_id "
+        "ORDER BY total DESC, wins DESC, user_id ASC",
+        (guild.id, week_start() if weekly else 0),
+    ).fetchall()
+    rows = [r for r in rows if guild.get_member(r[0]) is not None]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(place, f'**{place}.**')} <@{uid}> · ⭐ {total:,} · {wins:,} board{'s' if wins != 1 else ''}"
+        for place, (uid, total, wins) in enumerate(rows[:10], 1)
+    ]
+    description = "\n".join(lines) or "Nobody has cleared a board yet."
+    if weekly:
+        description += f"\n\nResets <t:{week_start() + 7 * 86400}:R>"
+    return info_embed(
+        title=f"Minesweeper {'Weekly' if weekly else 'All Time'} Leaderboard",
+        description=description,
+        thumbnail=guild.icon.url if guild.icon else None,
+    )
+
+
+class MineBoardView(discord.ui.View):
+    def __init__(self, command_interaction):
+        super().__init__(timeout=600)
+        self.command_interaction = command_interaction
+        self.weekly = False
+
+    @discord.ui.button(label="Show Weekly", style=discord.ButtonStyle.primary)
+    async def switch_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.command_interaction.user.id:
+            await fail(interaction, "Run /mineleaderboard yourself to use the buttons.")
+            return
+        self.weekly = not self.weekly
+        button.label = "Show All Time" if self.weekly else "Show Weekly"
+        await interaction.response.edit_message(
+            embed=mine_leaderboard_embed(interaction.guild, self.weekly), view=self
+        )
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        try:
+            await self.command_interaction.edit_original_response(view=self)
+        except discord.HTTPException:
+            pass
+
+
+@bot.tree.command(name="mineleaderboard", description="Show the top minesweeper players")
+@app_commands.guild_only()
+async def mineleaderboard(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=mine_leaderboard_embed(interaction.guild, False), view=MineBoardView(interaction)
+    )
+
+# ---------------------------------------------------------------------------
+# /devping and /eventping
+# Paste this block into main.py, just above the "/setlogs" section.
+# It must be BELOW the events block (it uses get_event_settings and set_event_setting).
+# ---------------------------------------------------------------------------
+db.execute(
+    "CREATE TABLE IF NOT EXISTS ping_settings ("
+    "guild_id INTEGER NOT NULL, name TEXT NOT NULL, role_id INTEGER NOT NULL, "
+    "PRIMARY KEY (guild_id, name))"
+)
+db.commit()
+
+
+def get_ping_setting(guild_id, name):
+    row = db.execute(
+        "SELECT role_id FROM ping_settings WHERE guild_id = ? AND name = ?", (guild_id, name)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def set_ping_setting(guild_id, name, role_id):
+    db.execute(
+        "INSERT INTO ping_settings (guild_id, name, role_id) VALUES (?, ?, ?) "
+        "ON CONFLICT(guild_id, name) DO UPDATE SET role_id = excluded.role_id",
+        (guild_id, name, role_id),
+    )
+    db.commit()
+
+
+async def send_ping(interaction, label, ping_role_id, perm_name, message):
+    guild, member = interaction.guild, interaction.user
+    perm_role_id = get_ping_setting(guild.id, perm_name)
+    allowed = (
+        member.id in TRUSTED_USER_IDS
+        or member.guild_permissions.administrator
+        or any(role.id == perm_role_id for role in member.roles)
+    )
+    if not allowed:
+        await fail(interaction, "You don't have permission to use this command.")
+        return
+
+    role = guild.get_role(ping_role_id) if ping_role_id else None
+    if role is None:
+        await fail(interaction, f"No {label.lower()} ping role is set. An administrator needs to set one.")
+        return
+
+    channel = interaction.channel
+    if not role.mentionable and not channel.permissions_for(guild.me).mention_everyone:
+        await fail(interaction, f"I can't ping {role.mention} here. Make the role mentionable, or give me "
+                                "the **Mention @everyone, @here, and All Roles** permission.")
+        return
+
+    embed = info_embed(
+        title=f"{label} Ping",
+        description=message,
+        fields=[("Sent By", member.mention, True)],
+    )
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await channel.send(
+            content=role.mention, embed=embed,
+            allowed_mentions=discord.AllowedMentions(everyone=False, users=False, roles=[role]),
+        )
+    except discord.HTTPException:
+        await fail(interaction, "I couldn't send the ping. Check my permissions in this channel.")
+        return
+    await interaction.followup.send(embed=make_embed("Ping sent."), ephemeral=True)
+    await send_log(guild, log_embed(
+        f"{label} Ping Sent", user=member,
+        description=f"{member.mention} pinged {role.mention} in {channel.mention}",
+    ))
+
+
+async def confirm_ping_setting(interaction, title, description):
+    embed = info_embed(title=title, description=description,
+                       fields=[("Set By", interaction.user.mention, True)])
+    await interaction.response.send_message(embed=embed)
+    await send_log(interaction.guild, embed)
+
+
+# --- Sending pings -----------------------------------------------------------
+@bot.tree.command(name="devping", description="Ping the dev ping role")
+@app_commands.guild_only()
+@app_commands.describe(message="Optional message to send with the ping")
+async def devping(interaction: discord.Interaction,
+                  message: Optional[app_commands.Range[str, 1, 1000]] = None):
+    await send_ping(interaction, "Dev", get_ping_setting(interaction.guild.id, "dev_ping"),
+                    "dev_perm", message)
+
+
+@bot.tree.command(name="eventping", description="Ping the event ping role")
+@app_commands.guild_only()
+@app_commands.describe(message="Optional message to send with the ping")
+async def eventping(interaction: discord.Interaction,
+                    message: Optional[app_commands.Range[str, 1, 1000]] = None):
+    await send_ping(interaction, "Event", get_event_settings(interaction.guild.id)[1],
+                    "event_perm", message)
+
+
+# --- Admin setup -------------------------------------------------------------
+@bot.tree.command(name="devpingrole", description="Set the role that /devping pings")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The role to ping")
+async def devpingrole(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be a ping role.")
+        return
+    set_ping_setting(interaction.guild.id, "dev_ping", role.id)
+    await confirm_ping_setting(interaction, "Dev Ping Role Set", f"/devping will now ping {role.mention}.")
+
+
+@bot.tree.command(name="eventpingrole", description="Set the role that /eventping and event starts ping")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The role to ping")
+async def eventpingrole(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be a ping role.")
+        return
+    set_event_setting(interaction.guild.id, "ping_role_id", role.id)
+    await confirm_ping_setting(interaction, "Event Ping Role Set",
+                               f"/eventping and event starts will now ping {role.mention}.")
+
+
+@bot.tree.command(name="devpingperm", description="Set which role can use /devping")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The role that can use /devping")
+async def devpingperm(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be given ping access.")
+        return
+    set_ping_setting(interaction.guild.id, "dev_perm", role.id)
+    await confirm_ping_setting(interaction, "Dev Ping Access Set",
+                               f"Members with {role.mention} can now use /devping.")
+
+
+@bot.tree.command(name="eventpingperm", description="Set which role can use /eventping")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@has_perms(administrator=True)
+@app_commands.describe(role="The role that can use /eventping")
+async def eventpingperm(interaction: discord.Interaction, role: discord.Role):
+    if role.is_default():
+        await fail(interaction, "@everyone can't be given ping access.")
+        return
+    set_ping_setting(interaction.guild.id, "event_perm", role.id)
+    await confirm_ping_setting(interaction, "Event Ping Access Set",
+                               f"Members with {role.mention} can now use /eventping.")
+
+# ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
