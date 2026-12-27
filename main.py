@@ -6181,6 +6181,505 @@ async def eventpingperm(interaction: discord.Interaction, role: discord.Role):
                                f"Members with {role.mention} can now use /eventping.")
 
 # ---------------------------------------------------------------------------
+# Push Your Luck: /luckgame, /multiplayerluckgame and /luckleaderboard
+# Paste this block into main.py, just above the "/setlogs" section.
+# It must be BELOW the minesweeper block (it uses Image, ImageDraw, captcha_font and week_start).
+# ---------------------------------------------------------------------------
+import math
+
+db.execute(
+    "CREATE TABLE IF NOT EXISTS luck_scores ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, "
+    "points INTEGER NOT NULL, won INTEGER NOT NULL, completed_at INTEGER NOT NULL)"
+)
+db.commit()
+
+LUCK_SEATS = 8
+LUCK_CHOICE_SECONDS = 30
+LUCK_BONUS = 15
+# name: (banks once unbanked points reach this, banks if best odds are below this, style)
+LUCK_BOTS = {
+    "Risky Jim": (55, 0.50, "high"),
+    "Careful Carol": (15, 0.75, "smart"),
+    "Banker Bob": (22, 0.65, "smart"),
+    "Lucky Lucy": (35, 0.55, "random"),
+    "All-In Al": (999, 0.0, "high"),
+    "Nervous Nina": (8, 0.80, "smart"),
+    "Maths Max": (40, 0.62, "smart"),
+}
+luck_busy = set()   # (guild_id, user_id) of everyone in a lobby or game
+luck_tasks = set()  # keeps running games from being garbage collected
+
+
+class LuckPlayer:
+    def __init__(self, name, user_id=None):
+        self.name = name
+        self.user_id = user_id  # None for AI players
+        self.bank = 0
+        self.points = 0
+        self.status = "in"  # in / banked / bust
+
+    @property
+    def label(self):
+        return f"<@{self.user_id}>" if self.user_id else f"🤖 {self.name}"
+
+    def cash_in(self, bonus=0):
+        self.bank += self.points + bonus
+        self.points = 0
+        self.status = "banked"
+
+
+def luck_bot_choice(player, current, remaining):
+    target, nerve, style = LUCK_BOTS[player.name]
+    high = sum(n > current for n in remaining) / len(remaining)
+    best = max(high, 1 - high)
+    if player.points and best < 1 and (player.points >= target or best < nerve):
+        return "bank"
+    if style == "random" and random.random() < 0.3:
+        return random.choice(("higher", "lower"))
+    if style == "high" and high >= 0.4:  # goes for the bigger numbers
+        return "higher"
+    return "higher" if high >= 0.5 else "lower"
+
+
+def luck_wheel(numbers):
+    size = 320
+    image = Image.new("RGB", (size, size), (49, 36, 40))
+    draw = ImageDraw.Draw(image)
+    box = [10, 10, size - 10, size - 10]
+    colours = [(190, 70, 70), (52, 132, 190), (58, 145, 90), (125, 85, 180), (180, 115, 40)]
+    if not numbers:
+        draw.ellipse(box, fill=(78, 58, 63))
+        return image
+    step = 360 / len(numbers)
+    for i, number in enumerate(numbers):
+        colour = colours[number % len(colours)]
+        draw.pieslice(box, i * step, (i + 1) * step, fill=colour, outline="white")
+        angle = math.radians((i + 0.5) * step)
+        spot = (size / 2 + 112 * math.cos(angle), size / 2 + 112 * math.sin(angle))
+        draw.text(spot, str(number), font=captcha_font(24), fill="white", anchor="mm")
+    return image
+
+
+def luck_overlay(image, centre):
+    """Add the pointer and the middle circle (these don't spin)."""
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(145, 2), (175, 2), (160, 36)], fill=(255, 215, 80), outline="black")
+    draw.ellipse([118, 118, 202, 202], fill=(34, 25, 28), outline="white", width=3)
+    draw.text((160, 160), centre, font=captcha_font(34), fill="white", anchor="mm")
+    return image
+
+
+def luck_still(numbers, current):
+    buffer = io.BytesIO()
+    luck_overlay(luck_wheel(numbers), str(current)).save(buffer, "PNG")
+    buffer.seek(0)
+    return discord.File(buffer, filename="wheel.png")
+
+
+def luck_spin(numbers, result):
+    """A GIF of the wheel slowing down and stopping on `result`."""
+    wheel = luck_wheel(numbers)
+    step = 360 / len(numbers)
+    final = 270 - (numbers.index(result) + 0.5) * step  # clockwise turn that puts it at the top
+    frames = []
+    for k in range(25):
+        eased = 1 - (1 - k / 24) ** 3
+        angle = final - 1080 * (1 - eased)
+        frame = wheel.rotate(-angle, resample=Image.BICUBIC, fillcolor=(49, 36, 40))
+        frames.append(luck_overlay(frame, str(result) if k == 24 else "?"))
+    buffer = io.BytesIO()
+    # no "loop" setting, so it plays once and stops on the result
+    frames[0].save(buffer, "GIF", save_all=True, append_images=frames[1:],
+                   duration=[90] * 24 + [5000])
+    buffer.seek(0)
+    return discord.File(buffer, filename="wheel.gif")
+
+
+class LuckChoiceView(discord.ui.View):
+    def __init__(self, game):
+        super().__init__(timeout=None)
+        self.game = game
+        self.choices = {}
+        self.done = asyncio.Event()
+
+    async def choose(self, interaction, choice):
+        player = next((p for p in self.game.players if p.user_id == interaction.user.id), None)
+        if player is None:
+            await fail(interaction, "You're not in this game.")
+            return
+        if self.done.is_set() or player.status != "in":
+            await fail(interaction, "You can't choose right now. Wait for the next round.")
+            return
+        self.choices[player.user_id] = choice
+        if all(p.user_id in self.choices for p in self.game.humans_in()):
+            self.done.set()
+        await interaction.response.send_message(
+            embed=make_embed(f"You chose **{choice.title()}**."), ephemeral=True
+        )
+
+    @discord.ui.button(label="Higher", emoji="⬆️", style=discord.ButtonStyle.success)
+    async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, "higher")
+
+    @discord.ui.button(label="Lower", emoji="⬇️", style=discord.ButtonStyle.primary)
+    async def lower(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, "lower")
+
+    @discord.ui.button(label="Bank", emoji="🏦", style=discord.ButtonStyle.secondary)
+    async def bank(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, "bank")
+
+    @discord.ui.button(label="End Game", style=discord.ButtonStyle.danger)
+    async def end(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.game.host_id:
+            await fail(interaction, "Only the host can end the game.")
+            return
+        self.game.cancelled = True
+        self.done.set()
+        await interaction.response.defer()
+
+
+class LuckGame:
+    def __init__(self, guild_id, host_id, players, rounds):
+        self.guild_id = guild_id
+        self.host_id = host_id
+        self.players = players
+        self.rounds = rounds
+        self.round = 1
+        self.cancelled = False
+        self.message = None
+
+    def humans_in(self):
+        return [p for p in self.players if p.user_id and p.status == "in"]
+
+    def embed(self, note, filename=None, title=None):
+        icons = {"in": "🎲", "banked": "🏦", "bust": "💥"}
+        lines = [
+            f"{icons[p.status]} {p.label} · Banked **{p.bank}** · Unbanked **{p.points}**"
+            for p in sorted(self.players, key=lambda p: p.bank, reverse=True)
+        ]
+        embed = info_embed(
+            title=title or f"Push Your Luck | Round {self.round} of {self.rounds}",
+            description=f"{note}\n\n" + "\n".join(lines),
+        )
+        if filename:
+            embed.set_image(url=f"attachment://{filename}")
+        return embed
+
+    async def show(self, note, file=None, view=None, title=None):
+        await self.message.edit(
+            content=None,
+            embed=self.embed(note, file.filename if file else None, title),
+            attachments=[file] if file else [],
+            view=view,
+        )
+
+    async def play_round(self):
+        for p in self.players:
+            p.points, p.status = 0, "in"
+        remaining = list(range(1, 14))
+        current = random.choice(remaining)
+        remaining.remove(current)
+        note = f"New round! The wheel starts on **{current}**."
+
+        while remaining and any(p.status == "in" for p in self.players):
+            # AI players decide before seeing what the humans do
+            choices = {
+                p.name: luck_bot_choice(p, current, remaining)
+                for p in self.players if not p.user_id and p.status == "in"
+            }
+            humans = self.humans_in()
+            if humans:
+                view = LuckChoiceView(self)
+                still = await asyncio.to_thread(luck_still, remaining, current)
+                await self.show(
+                    f"{note}\n**Higher or lower than {current}?** "
+                    f"You have {LUCK_CHOICE_SECONDS}s, or you bank automatically.",
+                    still, view,
+                )
+                try:
+                    await asyncio.wait_for(view.done.wait(), LUCK_CHOICE_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+                view.done.set()  # no late choices
+                view.stop()
+                if self.cancelled:
+                    return
+                for p in humans:
+                    choices[p.name] = view.choices.get(p.user_id, "bank")
+
+            active = [p for p in self.players if p.status == "in"]
+            for p in active:
+                if choices[p.name] == "bank":
+                    p.cash_in()
+            active = [p for p in active if p.status == "in"]
+            if not active:
+                break
+
+            result = random.choice(remaining)
+            spin = await asyncio.to_thread(luck_spin, remaining, result)
+            await self.show("🎡 Spinning...", spin)
+            await asyncio.sleep(3.5)
+
+            went = "higher" if result > current else "lower"
+            for p in active:
+                if choices[p.name] == went:
+                    p.points += result
+                else:
+                    p.points, p.status = 0, "bust"
+            remaining.remove(result)
+            current = result
+            note = f"It landed on **{result}**, which is **{went}**."
+
+        if not remaining:
+            survivors = [p for p in self.players if p.status == "in"]
+            for p in survivors:
+                p.cash_in(LUCK_BONUS)
+            if survivors:
+                note += (f"\n🌟 {', '.join(p.label for p in survivors)} cleared the wheel "
+                         f"and got **+{LUCK_BONUS}**!")
+        await self.show(f"{note}\n**Round {self.round} over.**")
+        await asyncio.sleep(5)
+
+    async def run(self):
+        try:
+            for self.round in range(1, self.rounds + 1):
+                await self.play_round()
+                if self.cancelled:
+                    await self.show("The host ended the game. No points were saved.",
+                                    title="Game Ended")
+                    return
+
+            top = max(p.bank for p in self.players)
+            winners = [p for p in self.players if p.bank == top]
+            now = int(time.time())
+            for p in self.players:
+                if p.user_id:
+                    db.execute(
+                        "INSERT INTO luck_scores (guild_id, user_id, points, won, completed_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (self.guild_id, p.user_id, p.bank, int(p.bank == top), now),
+                    )
+            db.commit()
+            for p in self.players:
+                p.points, p.status = 0, "banked"
+            await self.show(
+                f"🏆 {', '.join(p.label for p in winners)} won with **{top}** points!",
+                title="Push Your Luck | Final Results",
+            )
+        except discord.HTTPException as error:
+            print(f"Luck game stopped: {error!r}")
+        finally:
+            for p in self.players:
+                luck_busy.discard((self.guild_id, p.user_id))
+
+
+def start_luck_game(guild_id, host_id, humans, rounds, message):
+    players = [LuckPlayer(user.display_name, user.id) for user in humans]
+    # a key that can't clash with a member who is named like an AI
+    for p in players:
+        p.name = f"user-{p.user_id}"
+    bots = list(LUCK_BOTS)[: LUCK_SEATS - len(players)]
+    players += [LuckPlayer(name) for name in bots]
+    game = LuckGame(guild_id, host_id, players, rounds)
+    game.message = message
+    task = asyncio.create_task(game.run())
+    luck_tasks.add(task)
+    task.add_done_callback(luck_tasks.discard)
+
+
+class LuckLobbyView(discord.ui.View):
+    def __init__(self, host, guild_id, rounds):
+        super().__init__(timeout=600)
+        self.host = host
+        self.guild_id = guild_id
+        self.rounds = rounds
+        self.members = {host.id: host}
+        self.message = None
+        self.closed = False
+
+    def embed(self):
+        names = "\n".join(f"<@{uid}>{' 👑' if uid == self.host.id else ''}" for uid in self.members)
+        return info_embed(
+            title="Push Your Luck | Lobby",
+            description=f"**Rounds:** {self.rounds}\n"
+                        f"**Players ({len(self.members)}/{LUCK_SEATS}):**\n{names}\n\n"
+                        "The host needs 2 or more players to start. AIs fill the empty spots.",
+        )
+
+    def release(self):
+        self.closed = True
+        self.stop()
+        for uid in self.members:
+            luck_busy.discard((self.guild_id, uid))
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if self.closed:
+            await fail(interaction, "This lobby is closed.")
+            return False
+        return True
+
+    @discord.ui.button(label="Join", style=discord.ButtonStyle.success)
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
+        key = (self.guild_id, interaction.user.id)
+        if interaction.user.id in self.members:
+            await fail(interaction, "You've already joined.")
+        elif key in luck_busy:
+            await fail(interaction, "You're already in another luck game.")
+        elif len(self.members) >= LUCK_SEATS:
+            await fail(interaction, "This game is full.")
+        else:
+            luck_busy.add(key)
+            self.members[interaction.user.id] = interaction.user
+            await interaction.response.edit_message(embed=self.embed())
+
+    @discord.ui.button(label="Leave", style=discord.ButtonStyle.secondary)
+    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id == self.host.id:
+            await fail(interaction, "You're the host. Use Cancel Game instead.")
+        elif interaction.user.id not in self.members:
+            await fail(interaction, "You're not in this game.")
+        else:
+            del self.members[interaction.user.id]
+            luck_busy.discard((self.guild_id, interaction.user.id))
+            await interaction.response.edit_message(embed=self.embed())
+
+    @discord.ui.button(label="Start", style=discord.ButtonStyle.primary)
+    async def start(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.host.id:
+            await fail(interaction, "Only the host can start the game.")
+        elif len(self.members) < 2:
+            await fail(interaction, "You need at least 2 players to start.")
+        else:
+            self.closed = True  # players stay marked as busy while the game runs
+            self.stop()
+            await interaction.response.defer()
+            start_luck_game(self.guild_id, self.host.id, list(self.members.values()),
+                            self.rounds, self.message)
+
+    @discord.ui.button(label="Cancel Game", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.host.id:
+            await fail(interaction, "Only the host can cancel the game.")
+            return
+        self.release()
+        await interaction.response.edit_message(
+            embed=info_embed(title="Game Cancelled", description="The host cancelled the game."),
+            view=None,
+        )
+
+    async def on_timeout(self):
+        if self.closed:
+            return
+        self.release()
+        try:
+            await self.message.edit(
+                embed=info_embed(title="Lobby Closed", description="The game wasn't started in time."),
+                view=None,
+            )
+        except discord.HTTPException:
+            pass
+
+
+@bot.tree.command(name="luckgame", description="Play Push Your Luck against 7 AI players")
+@app_commands.guild_only()
+@app_commands.describe(rounds="How many rounds to play (5-20)")
+async def luckgame(interaction: discord.Interaction, rounds: app_commands.Range[int, 5, 20]):
+    key = (interaction.guild.id, interaction.user.id)
+    if key in luck_busy:
+        await fail(interaction, "You're already in a luck game.")
+        return
+    luck_busy.add(key)
+    try:
+        await interaction.response.send_message(embed=make_embed("Starting your game..."))
+        sent = await interaction.original_response()
+    except discord.HTTPException:
+        luck_busy.discard(key)
+        raise
+    # a partial message can still be edited after the 15 minute command token expires
+    message = interaction.channel.get_partial_message(sent.id)
+    start_luck_game(interaction.guild.id, interaction.user.id, [interaction.user], rounds, message)
+
+
+@bot.tree.command(name="multiplayerluckgame", description="Host a Push Your Luck game")
+@app_commands.guild_only()
+@app_commands.describe(rounds="How many rounds to play (5-20)")
+async def multiplayerluckgame(interaction: discord.Interaction,
+                              rounds: app_commands.Range[int, 5, 20]):
+    key = (interaction.guild.id, interaction.user.id)
+    if key in luck_busy:
+        await fail(interaction, "You're already in a luck game.")
+        return
+    luck_busy.add(key)
+    view = LuckLobbyView(interaction.user, interaction.guild.id, rounds)
+    try:
+        await interaction.response.send_message(embed=view.embed(), view=view)
+        sent = await interaction.original_response()
+    except discord.HTTPException:
+        view.release()
+        raise
+    view.message = interaction.channel.get_partial_message(sent.id)
+
+
+def luck_leaderboard_embed(guild, weekly):
+    rows = db.execute(
+        "SELECT user_id, SUM(points) AS total, COUNT(*), SUM(won) FROM luck_scores "
+        "WHERE guild_id = ? AND completed_at >= ? GROUP BY user_id "
+        "ORDER BY total DESC, user_id ASC",
+        (guild.id, week_start() if weekly else 0),
+    ).fetchall()
+    rows = [r for r in rows if guild.get_member(r[0]) is not None]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(place, f'**{place}.**')} <@{uid}> · {total:,} points · "
+        f"{games:,} game{'s' if games != 1 else ''} · {wins:,} win{'s' if wins != 1 else ''}"
+        for place, (uid, total, games, wins) in enumerate(rows[:10], 1)
+    ]
+    description = "\n".join(lines) or "Nobody has finished a game yet."
+    if weekly:
+        description += f"\n\nResets <t:{week_start() + 7 * 86400}:R>"
+    return info_embed(
+        title=f"Push Your Luck {'Weekly' if weekly else 'All Time'} Leaderboard",
+        description=description,
+        thumbnail=guild.icon.url if guild.icon else None,
+    )
+
+
+class LuckBoardView(discord.ui.View):
+    def __init__(self, command_interaction):
+        super().__init__(timeout=600)
+        self.command_interaction = command_interaction
+        self.weekly = False
+
+    @discord.ui.button(label="Show Weekly", style=discord.ButtonStyle.primary)
+    async def switch(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.command_interaction.user.id:
+            await fail(interaction, "Run /luckleaderboard yourself to use the buttons.")
+            return
+        self.weekly = not self.weekly
+        button.label = "Show All Time" if self.weekly else "Show Weekly"
+        await interaction.response.edit_message(
+            embed=luck_leaderboard_embed(interaction.guild, self.weekly), view=self
+        )
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True
+        try:
+            await self.command_interaction.edit_original_response(view=self)
+        except discord.HTTPException:
+            pass
+
+
+@bot.tree.command(name="luckleaderboard", description="Show the top Push Your Luck players")
+@app_commands.guild_only()
+async def luckleaderboard(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        embed=luck_leaderboard_embed(interaction.guild, False), view=LuckBoardView(interaction)
+    )
+
+# ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
