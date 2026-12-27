@@ -6215,6 +6215,7 @@ class LuckPlayer:
     def __init__(self, name, user_id=None):
         self.name = name
         self.user_id = user_id  # None for AI players
+        self.display = name
         self.bank = 0
         self.points = 0
         self.status = "in"  # in / banked / bust
@@ -6242,52 +6243,79 @@ def luck_bot_choice(player, current, remaining):
     return "higher" if high >= 0.5 else "lower"
 
 
-def luck_wheel(numbers):
-    size = 320
-    image = Image.new("RGB", (size, size), (49, 36, 40))
+LUCK_ORDER = [1, 9, 4, 11, 6, 8, 2, 13, 5, 10, 3, 7, 12]  # places on the wheel
+LUCK_STEP = 360 / 13
+
+
+def luck_angle(number):
+    """Clockwise turn that puts `number` under the pointer."""
+    return 270 - (LUCK_ORDER.index(number) + 0.5) * LUCK_STEP
+
+
+def luck_wheel(remaining):
+    """The wheel. Numbers already used stay in place but are greyed out."""
+    image = Image.new("RGBA", (440, 440), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    box = [10, 10, size - 10, size - 10]
-    colours = [(190, 70, 70), (52, 132, 190), (58, 145, 90), (125, 85, 180), (180, 115, 40)]
-    if not numbers:
-        draw.ellipse(box, fill=(78, 58, 63))
-        return image
-    step = 360 / len(numbers)
-    for i, number in enumerate(numbers):
-        colour = colours[number % len(colours)]
-        draw.pieslice(box, i * step, (i + 1) * step, fill=colour, outline="white")
-        angle = math.radians((i + 0.5) * step)
-        spot = (size / 2 + 112 * math.cos(angle), size / 2 + 112 * math.sin(angle))
-        draw.text(spot, str(number), font=captcha_font(24), fill="white", anchor="mm")
+    for i, number in enumerate(LUCK_ORDER):
+        live = number in remaining
+        fill = ((240, 185, 45) if i < 8 else (140, 90, 220)) if live else (55, 55, 75)
+        draw.pieslice([4, 4, 436, 436], i * LUCK_STEP, (i + 1) * LUCK_STEP,
+                      fill=fill, outline="white", width=3)
+        angle = math.radians((i + 0.5) * LUCK_STEP)
+        spot = (220 + 165 * math.cos(angle), 220 + 165 * math.sin(angle))
+        draw.text(spot, str(number), font=captcha_font(34), anchor="mm",
+                  fill="white" if live else (115, 115, 135))
     return image
 
 
-def luck_overlay(image, centre):
-    """Add the pointer and the middle circle (these don't spin)."""
+def luck_panel(players):
+    """Background with the player cards down the left."""
+    image = Image.new("RGB", (800, 480), (20, 22, 55))
     draw = ImageDraw.Draw(image)
-    draw.polygon([(145, 2), (175, 2), (160, 36)], fill=(255, 215, 80), outline="black")
-    draw.ellipse([118, 118, 202, 202], fill=(34, 25, 28), outline="white", width=3)
-    draw.text((160, 160), centre, font=captcha_font(34), fill="white", anchor="mm")
+    for i, p in enumerate(players):
+        top = 8 + i * 59
+        fill = (24, 120, 100) if p.user_id else (45, 50, 120)
+        draw.rounded_rectangle([10, top, 310, top + 52], radius=9, fill=fill)
+        draw.text((22, top + 15), p.display[:18], font=captcha_font(20), fill="white", anchor="lm")
+        state, colour = {
+            "banked": ("BANKED", (130, 235, 150)),
+            "bust": ("BUST", (255, 120, 120)),
+            "in": (f"at risk: {p.points}", (255, 215, 80)),
+        }[p.status]
+        draw.text((22, top + 39), state, font=captcha_font(16), fill=colour, anchor="lm")
+        draw.text((298, top + 26), str(p.bank), font=captcha_font(30), fill="white", anchor="rm")
     return image
 
 
-def luck_still(numbers, current):
+def luck_board(panel, wheel, angle, centre):
+    image = panel.copy()
+    turned = wheel.rotate(-angle, resample=Image.BICUBIC)
+    image.paste(turned, (340, 25), turned)
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(540, 6), (580, 6), (560, 54)], fill=(80, 215, 255), outline="white")
+    draw.ellipse([492, 177, 628, 313], fill=(45, 170, 80), outline="white", width=6)
+    draw.text((560, 245), centre, font=captcha_font(60), fill="white", anchor="mm")
+    return image
+
+
+def luck_still(players, remaining, current):
     buffer = io.BytesIO()
-    luck_overlay(luck_wheel(numbers), str(current)).save(buffer, "PNG")
+    board = luck_board(luck_panel(players), luck_wheel(remaining), luck_angle(current), str(current))
+    board.save(buffer, "PNG")
     buffer.seek(0)
     return discord.File(buffer, filename="wheel.png")
 
 
-def luck_spin(numbers, result):
-    """A GIF of the wheel slowing down and stopping on `result`."""
-    wheel = luck_wheel(numbers)
-    step = 360 / len(numbers)
-    final = 270 - (numbers.index(result) + 0.5) * step  # clockwise turn that puts it at the top
+def luck_spin(players, remaining, current, result):
+    """A GIF of the wheel spinning from `current` and stopping on `result`."""
+    panel, wheel = luck_panel(players), luck_wheel(remaining)
+    start = luck_angle(current)
+    travel = 1080 + (luck_angle(result) - start) % 360
     frames = []
     for k in range(25):
         eased = 1 - (1 - k / 24) ** 3
-        angle = final - 1080 * (1 - eased)
-        frame = wheel.rotate(-angle, resample=Image.BICUBIC, fillcolor=(49, 36, 40))
-        frames.append(luck_overlay(frame, str(result) if k == 24 else "?"))
+        frames.append(luck_board(panel, wheel, start + travel * eased,
+                                 str(result) if k == 24 else "?"))
     buffer = io.BytesIO()
     # no "loop" setting, so it plays once and stops on the result
     frames[0].save(buffer, "GIF", save_all=True, append_images=frames[1:],
@@ -6302,6 +6330,7 @@ class LuckChoiceView(discord.ui.View):
         self.game = game
         self.choices = {}
         self.done = asyncio.Event()
+        self.prompt = ""
 
     async def choose(self, interaction, choice):
         player = next((p for p in self.game.players if p.user_id == interaction.user.id), None)
@@ -6312,23 +6341,26 @@ class LuckChoiceView(discord.ui.View):
             await fail(interaction, "You can't choose right now. Wait for the next round.")
             return
         self.choices[player.user_id] = choice
-        if all(p.user_id in self.choices for p in self.game.humans_in()):
+        waiting = [p.label for p in self.game.humans_in() if p.user_id not in self.choices]
+        if waiting:  # show who still needs to pick
+            await interaction.response.edit_message(
+                embed=self.game.embed(f"{self.prompt}\nWaiting for {', '.join(waiting)}", "wheel.png")
+            )
+        else:
             self.done.set()
-        await interaction.response.send_message(
-            embed=make_embed(f"You chose **{choice.title()}**."), ephemeral=True
-        )
+            await interaction.response.defer()
 
-    @discord.ui.button(label="Higher", emoji="⬆️", style=discord.ButtonStyle.success)
-    async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.choose(interaction, "higher")
+    @discord.ui.button(label="Bank", emoji="🏦", style=discord.ButtonStyle.success)
+    async def bank(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, "bank")
 
     @discord.ui.button(label="Lower", emoji="⬇️", style=discord.ButtonStyle.primary)
     async def lower(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.choose(interaction, "lower")
 
-    @discord.ui.button(label="Bank", emoji="🏦", style=discord.ButtonStyle.secondary)
-    async def bank(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.choose(interaction, "bank")
+    @discord.ui.button(label="Higher", emoji="⬆️", style=discord.ButtonStyle.primary)
+    async def higher(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.choose(interaction, "higher")
 
     @discord.ui.button(label="End Game", style=discord.ButtonStyle.danger)
     async def end(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -6354,25 +6386,20 @@ class LuckGame:
         return [p for p in self.players if p.user_id and p.status == "in"]
 
     def embed(self, note, filename=None, title=None):
-        icons = {"in": "🎲", "banked": "🏦", "bust": "💥"}
-        lines = [
-            f"{icons[p.status]} {p.label} · Banked **{p.bank}** · Unbanked **{p.points}**"
-            for p in sorted(self.players, key=lambda p: p.bank, reverse=True)
-        ]
         embed = info_embed(
             title=title or f"Push Your Luck | Round {self.round} of {self.rounds}",
-            description=f"{note}\n\n" + "\n".join(lines),
+            description=note,
         )
         if filename:
             embed.set_image(url=f"attachment://{filename}")
         return embed
 
     async def show(self, note, file=None, view=None, title=None):
+        if file is None:
+            file = await asyncio.to_thread(luck_still, self.players, self.remaining, self.current)
         await self.message.edit(
-            content=None,
-            embed=self.embed(note, file.filename if file else None, title),
-            attachments=[file] if file else [],
-            view=view,
+            content=None, embed=self.embed(note, file.filename, title),
+            attachments=[file], view=view,
         )
 
     async def play_round(self):
@@ -6381,6 +6408,7 @@ class LuckGame:
         remaining = list(range(1, 14))
         current = random.choice(remaining)
         remaining.remove(current)
+        self.remaining, self.current = remaining, current
         note = f"New round! The wheel starts on **{current}**."
 
         while remaining and any(p.status == "in" for p in self.players):
@@ -6392,12 +6420,9 @@ class LuckGame:
             humans = self.humans_in()
             if humans:
                 view = LuckChoiceView(self)
-                still = await asyncio.to_thread(luck_still, remaining, current)
-                await self.show(
-                    f"{note}\n**Higher or lower than {current}?** "
-                    f"You have {LUCK_CHOICE_SECONDS}s, or you bank automatically.",
-                    still, view,
-                )
+                view.prompt = (f"{note}\n**Higher or lower than {current}?** "
+                               f"Auto-bank <t:{int(time.time()) + LUCK_CHOICE_SECONDS}:R>.")
+                await self.show(view.prompt, view=view)
                 try:
                     await asyncio.wait_for(view.done.wait(), LUCK_CHOICE_SECONDS)
                 except asyncio.TimeoutError:
@@ -6418,7 +6443,7 @@ class LuckGame:
                 break
 
             result = random.choice(remaining)
-            spin = await asyncio.to_thread(luck_spin, remaining, result)
+            spin = await asyncio.to_thread(luck_spin, self.players, remaining, current, result)
             await self.show("🎡 Spinning...", spin)
             await asyncio.sleep(3.5)
 
@@ -6429,7 +6454,7 @@ class LuckGame:
                 else:
                     p.points, p.status = 0, "bust"
             remaining.remove(result)
-            current = result
+            current = self.current = result
             note = f"It landed on **{result}**, which is **{went}**."
 
         if not remaining:
