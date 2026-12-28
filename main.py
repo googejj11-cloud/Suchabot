@@ -6705,6 +6705,17 @@ async def luckleaderboard(interaction: discord.Interaction):
     )
 
 # ---------------------------------------------------------------------------
+# Badges
+# ---------------------------------------------------------------------------
+import badges
+
+badges.setup(
+    bot, db,
+    info_embed=info_embed, fail=fail, send_log=send_log,
+    has_perms=has_perms,
+)
+
+# ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="setlogs", description="Set the channel where the bot logs server activity")
