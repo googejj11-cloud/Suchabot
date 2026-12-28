@@ -20,7 +20,7 @@ BADGES = {
     "1_year": ("1 Year", "time", 12),
     "2_years": ("2 Years", "time", 24),
     "security_personnel": ("Security Personnel", "manual", 0),
-    "tunair_personnel": ("TunAir Personnel", "manual", 0),
+    "tunair_personnel": ("Tunair Personnel", "manual", 0),
     "5_trainings": ("5 Trainings", "training", 5),
     "15_trainings": ("15 Trainings", "training", 15),
     "30_trainings": ("30 Trainings", "training", 30),
@@ -30,6 +30,15 @@ BADGES = {
     "captain": ("Captain Rank", "manual", 0),
     "operation_snowfall": ("Operation Snowfall", "manual", 0),
 }
+# page name -> the badges on it
+PAGES = {
+    "Membership": ("welcome", "1_month", "6_months", "1_year", "2_years"),
+    "Branch": ("security_personnel", "tunair_personnel"),
+    "Tunair": ("5_flights", "15_flights", "captain"),
+    "Security": ("5_trainings", "15_trainings", "30_trainings", "watchman"),
+    "Events": ("operation_snowfall",),
+}
+
 # Badges an admin can give by hand (everything that isn't Welcome or a time badge).
 CHOICES = [app_commands.Choice(name=name, value=key)
            for key, (name, kind, _) in BADGES.items() if kind not in ("welcome", "time")]
@@ -80,10 +89,13 @@ def fitted(draw, text, size, width):
     return font(size)
 
 
-def render(username, avatar_bytes, states):
-    image = Image.new("RGB", (800, 828), (15, 20, 30))
+def render(username, avatar_bytes, states, page):
+    states = [s for s in states if s[0] in PAGES[page]]
+    rows = (len(states) + 4) // 5
+    height = 216 + rows * 204
+    image = Image.new("RGB", (800, height), (15, 20, 30))
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle([8, 8, 791, 819], radius=22, fill=(19, 25, 37), outline=GREEN, width=3)
+    draw.rounded_rectangle([8, 8, 791, height - 9], radius=22, fill=(19, 25, 37), outline=GREEN, width=3)
 
     # header: avatar, name, progress
     avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGB").resize((112, 112), Image.LANCZOS)
@@ -94,7 +106,7 @@ def render(username, avatar_bytes, states):
 
     total = sum(s[2] for s in states)
     draw.text((188, 36), username, font=fitted(draw, username, 40, 560), fill=WHITE)
-    draw.text((188, 98), "ALL BADGES", font=font(19), fill=GREEN, anchor="lm")
+    draw.text((188, 98), f"{page.upper()} BADGES", font=font(19), fill=GREEN, anchor="lm")
     draw.text((752, 98), f"{total} / {len(states)} UNLOCKED", font=font(19), fill=GREY, anchor="rm")
     draw.rounded_rectangle([188, 122, 752, 138], radius=8, fill=(45, 53, 70))
     if total:
@@ -102,7 +114,9 @@ def render(username, avatar_bytes, states):
                                radius=8, fill=GREEN)
 
     for i, (key, name, unlocked, note) in enumerate(states):
-        left, top = 41 + (i % 5) * 146, 177 + (i // 5) * 204
+        in_row = min(5, len(states) - (i // 5) * 5)  # centre short rows
+        left = 41 + (i % 5) * 146 + (5 - in_row) * 73
+        top = 177 + (i // 5) * 204
         cx = left + 68
         draw.rounded_rectangle([left, top, left + 136, top + 195], radius=12,
                                fill=(32, 41, 58) if unlocked else (23, 30, 43))
@@ -129,6 +143,52 @@ def render(username, avatar_bytes, states):
     image.save(buffer, "PNG")
     buffer.seek(0)
     return buffer
+
+
+class BadgePages(discord.ui.View):
+    def __init__(self, owner_id, username, avatar, states, fail):
+        super().__init__(timeout=600)
+        self.owner_id, self.username, self.avatar = owner_id, username, avatar
+        self.states, self.fail = states, fail
+        self.page = next(iter(PAGES))
+        self.message = None
+        for name in PAGES:
+            button = discord.ui.Button(label=name)
+            button.callback = self.opener(name)
+            self.add_item(button)
+        self.highlight()
+
+    def highlight(self):
+        for button in self.children:
+            current = button.label == self.page
+            button.style = discord.ButtonStyle.success if current else discord.ButtonStyle.secondary
+
+    async def file(self):
+        buffer = await asyncio.to_thread(render, self.username, self.avatar, self.states, self.page)
+        return discord.File(buffer, filename="badges.png")
+
+    def opener(self, name):
+        async def callback(interaction):
+            await interaction.response.defer()
+            self.page = name
+            self.highlight()
+            await interaction.edit_original_response(attachments=[await self.file()], view=self)
+        return callback
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await self.fail(interaction, "Run /badges yourself to use these buttons.")
+            return False
+        return True
+
+    async def on_timeout(self):
+        for button in self.children:
+            button.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 def setup(bot, db, *, info_embed, fail, send_log, has_perms, can_host=None):
@@ -167,8 +227,10 @@ def setup(bot, db, *, info_embed, fail, send_log, has_perms, can_host=None):
         await interaction.response.defer()
         states = badge_states(member.joined_at, *load(interaction.guild.id, member.id))
         avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-        buffer = await asyncio.to_thread(render, member.display_name, avatar, states)
-        await interaction.followup.send(file=discord.File(buffer, filename="badges.png"))
+        view = BadgePages(interaction.user.id, member.display_name, avatar, states, fail)
+        sent = await interaction.followup.send(file=await view.file(), view=view, wait=True)
+        # a plain channel message can still be edited after the command token expires
+        view.message = interaction.channel.get_partial_message(sent.id)
 
     @bot.tree.command(name="addbadge", description="Give a member a badge")
     @app_commands.guild_only()
