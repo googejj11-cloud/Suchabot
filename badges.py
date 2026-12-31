@@ -29,6 +29,11 @@ BADGES = {
     "15_flights": ("15 Flights", "flight", 15),
     "captain": ("Captain Rank", "manual", 0),
     "operation_snowfall": ("Operation Snowfall", "manual", 0),
+    "Booster": ("Booster", "manual", 0),
+    "Community_Contributor": ("Community Contributor", "manual", 0),
+    "Content_Creator": ("Content Creator", "manual", 0),
+    "Developer": ("Developer", "manual", 0),
+    "Website_Contributor": ("Website Contributor", "manual", 0),
 }
 # page name -> the badges on it
 PAGES = {
@@ -37,6 +42,7 @@ PAGES = {
     "Tunair": ("5_flights", "15_flights", "captain"),
     "Security": ("5_trainings", "15_trainings", "30_trainings", "watchman"),
     "Events": ("operation_snowfall",),
+    "Community": ("Booster", "Community_Contributor", "Content_Creator", "Developer", "Website_Contributor"),
 }
 
 # Badges an admin can give by hand (everything that isn't Welcome or a time badge).

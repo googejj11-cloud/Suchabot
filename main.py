@@ -6717,6 +6717,16 @@ badges.setup(
 
 print("Badges loaded from", __file__)
 
+import funds
+import idcard
+
+funds.setup(bot, db, info_embed=info_embed, fail=fail, send_log=send_log, has_perms=has_perms)
+idcard.setup(
+    bot, db,
+    info_embed=info_embed, fail=fail, send_log=send_log, has_perms=has_perms,
+    get_xp=get_xp, level_from_xp=level_from_xp, ranked_members=ranked_members,
+)
+
 # ---------------------------------------------------------------------------
 # /setlogs (administrators only)
 # ---------------------------------------------------------------------------
