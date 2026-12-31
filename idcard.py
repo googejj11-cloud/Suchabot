@@ -202,6 +202,7 @@ def setup(bot, db, *, info_embed, fail, send_log, has_perms,
     @has_perms(administrator=True)
     async def setdepartment(interaction: discord.Interaction, user: discord.Member,
                             department: app_commands.Range[str, 1, 30]):
+        await interaction.response.defer()
         department = " ".join(department.split()) or "Unassigned"
         profile(interaction.guild.id, user.id)
         db.execute("UPDATE id_cards SET department = ? WHERE guild_id = ? AND user_id = ?",
@@ -210,5 +211,5 @@ def setup(bot, db, *, info_embed, fail, send_log, has_perms,
         embed = info_embed(title="Department Set", fields=[
             ("User", user.mention, True), ("Department", department, True),
             ("By", interaction.user.mention, True)], thumbnail=user.display_avatar.url)
-        await interaction.response.send_message(embed=embed)
+        await interaction.followup.send(embed=embed)
         await send_log(interaction.guild, embed)
