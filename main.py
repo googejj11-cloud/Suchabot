@@ -3271,12 +3271,8 @@ ticket_pending_names = set()  # channel names being created right now, so they a
 
 TICKET_TYPES = [
     ("Verification", "verification", "✅", "Get help with verifying"),
-    ("Report a Member", "report", "🚨", "Report someone who is breaking the rules"),
     ("Request a Role", "role", "💎", "Ask for a role"),
-    ("Appeal", "appeal", "⚖️", "Appeal a punishment"),
-    ("Contact Staff", "staff", "💬", "Talk to the staff team"),
     ("Request Alliance", "alliance", "🤝", "Ask for an alliance with the server"),
-    ("Cryons", "cryons", "❄️", "Answer the daily challenge or cash out Cryons"),
     ("Misc", "misc", "📌", "Anything that doesn't fit above"),
 ]
 TICKET_LABELS = {value: (label, emoji) for label, value, emoji, _ in TICKET_TYPES}
