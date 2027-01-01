@@ -647,6 +647,13 @@ def build_case_embed(guild, member, moderator, action, case, reason,
             value=str(count_warnings(guild.id, member.id)),
             inline=False,
         )
+        # punishment DMs (not the public replies or logs) link to the appeals server
+    if not public and action in ("Warn", "Timeout", "Kick", "Ban", "Softban"):
+        embed.add_field(
+            name="Appeal",
+            value="[Join the appeals server](https://discord.gg/6Gh2npCvyB)\nhttps://discord.gg/6Gh2npCvyB",
+            inline=False,
+        )
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.set_footer(text=f"Sent via {bot.user.name}")
     return embed
